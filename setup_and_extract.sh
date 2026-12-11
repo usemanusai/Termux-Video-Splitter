@@ -26,7 +26,7 @@ mkdir -p "$FRAMES_DIR"
 cd "$WORKSPACE_DIR"
 
 echo ""
-echo "Scanning entire phone for .mp4 files and sorting by newest..."
+echo "Scanning entire phone for video files (mp4, m4v, mov, mkv, webm, 3gp, avi, ts) and sorting by newest..."
 echo "(This may take a minute depending on storage size)"
 
 # Safely find all mp4s, get their timestamps, sort by newest (-r -n), and handle spaces
@@ -35,12 +35,12 @@ while IFS= read -r -d $'\0'; do
     # Remove the timestamp from the beginning of the string to just get the file path
     filepath="${REPLY#* }"
     files+=("$filepath")
-done < <(find "$HOME" /storage/emulated/0 -type f -iname "*.mp4" -printf '%T@ %p\0' 2>/dev/null | sort -z -r -n)
+done < <(find "$HOME" /storage/emulated/0 -type f \( -iname "*.mp4" -o -iname "*.m4v" -o -iname "*.mov" -o -iname "*.mkv" -o -iname "*.webm" -o -iname "*.3gp" -o -iname "*.avi" -o -iname "*.ts" \) -printf '%T@ %p\0' 2>/dev/null | sort -z -r -n)
 
 total=${#files[@]}
 
 if [ $total -eq 0 ]; then
-    echo "Error: No .mp4 files found anywhere on the device."
+    echo "Error: No video files found anywhere on the device."
     exit 1
 fi
 
@@ -201,14 +201,42 @@ prompt_crf() {
     done
 }
 
+count_streams() {
+    local file="$1" selector="$2"
+    ffprobe -v error -select_streams "$selector" -show_entries stream=index -of csv=p=0 "$file" 2>/dev/null | grep -c . || true
+}
+
+map_source_streams() {
+    local src="$1" index codec
+    MAP_ARGS=(-map 0:V -map 0:a?)
+    TEXT_SUB_COUNT=0
+    DROPPED_SUB_COUNT=0
+    while IFS=, read -r index codec; do
+        [[ -z "$index" ]] && continue
+        if [[ "$codec" =~ ^(mov_text|subrip|ass|ssa|webvtt)$ ]]; then
+            MAP_ARGS+=(-map "0:$index")
+            TEXT_SUB_COUNT=$((TEXT_SUB_COUNT + 1))
+        else
+            DROPPED_SUB_COUNT=$((DROPPED_SUB_COUNT + 1))
+        fi
+    done < <(ffprobe -v error -select_streams s -show_entries stream=index,codec_name -of csv=p=0 "$src" 2>/dev/null)
+    ATTACHED_PIC_COUNT=$(( $(count_streams "$src" v) - $(count_streams "$src" V) ))
+}
+
 audio_codec_option() {
-    local src="$1" codec
-    codec=$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of csv=p=0 "$src" 2>/dev/null | head -n1)
-    case "$codec" in
-        aac|mp3|ac3|eac3|alac) echo "copy" ;;
-        "") echo "none" ;;
-        *) echo "aac" ;;
-    esac
+    local src="$1" codecs codec
+    codecs=$(ffprobe -v error -select_streams a -show_entries stream=codec_name -of csv=p=0 "$src" 2>/dev/null)
+    if [[ -z "$codecs" ]]; then
+        echo "none"
+        return 0
+    fi
+    while IFS= read -r codec; do
+        case "$codec" in
+            aac|mp3|ac3|eac3|alac) ;;
+            *) echo "aac"; return 0 ;;
+        esac
+    done <<< "$codecs"
+    echo "copy"
 }
 
 human_size() {
@@ -216,12 +244,34 @@ human_size() {
 }
 
 verify_shrunk_output() {
-    local src="$1" out="$2" src_dur out_dur out_video
-    out_video=$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of csv=p=0 "$out" 2>/dev/null | head -n1)
-    if [[ "$out_video" != "hevc" ]]; then
-        echo "Verification failed: output has no HEVC video stream."
+    local src="$1" out="$2" src_dur out_dur codec
+    local src_video out_video src_audio out_audio out_subs
+    src_video=$(count_streams "$src" V)
+    out_video=$(count_streams "$out" V)
+    if (( out_video != src_video )); then
+        echo "Verification failed: video streams $out_video in output, $src_video in source."
         return 1
     fi
+    while IFS= read -r codec; do
+        if [[ "$codec" != "hevc" ]]; then
+            echo "Verification failed: output video stream codec is '$codec', expected hevc."
+            return 1
+        fi
+    done < <(ffprobe -v error -select_streams V -show_entries stream=codec_name -of csv=p=0 "$out" 2>/dev/null)
+
+    src_audio=$(count_streams "$src" a)
+    out_audio=$(count_streams "$out" a)
+    if (( out_audio != src_audio )); then
+        echo "Verification failed: audio streams $out_audio in output, $src_audio in source."
+        return 1
+    fi
+
+    out_subs=$(count_streams "$out" s)
+    if (( out_subs != TEXT_SUB_COUNT )); then
+        echo "Verification failed: subtitle streams $out_subs in output, $TEXT_SUB_COUNT expected."
+        return 1
+    fi
+
     src_dur=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$src" 2>/dev/null)
     out_dur=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$out" 2>/dev/null)
     if [[ -z "$src_dur" || -z "$out_dur" ]]; then
@@ -236,14 +286,28 @@ verify_shrunk_output() {
 }
 
 shrink_video() {
-    local src="$1" crf="$2" base out tmp audio_opt src_bytes free_bytes out_bytes
-    base=$(basename "${src%.*}")
-    while [[ "$base" =~ ^(.+)_crf[0-9]+$ ]]; do base="${BASH_REMATCH[1]}"; done
-    out="$SHRINK_DIR/${base}_crf${crf}.mp4"
-    tmp="$SHRINK_DIR/.${base}_crf${crf}.partial.mp4"
+    local src="$1" crf="$2" base out tmp audio_opt src_bytes free_bytes out_bytes n
+    local -a audio_args video_args
 
     require_tools || return 1
+
+    if (( $(count_streams "$src" V) == 0 )); then
+        echo "Error: $src has no video stream to shrink."
+        return 1
+    fi
+
+    base=$(basename "${src%.*}")
+    while [[ "$base" =~ ^(.+)_crf[0-9]+(_[0-9]+)?$ ]]; do base="${BASH_REMATCH[1]}"; done
+
     mkdir -p "$SHRINK_DIR" || { echo "Error: cannot create $SHRINK_DIR"; return 1; }
+
+    out="$SHRINK_DIR/${base}_crf${crf}.mp4"
+    n=2
+    while [[ -e "$out" ]]; do
+        out="$SHRINK_DIR/${base}_crf${crf}_${n}.mp4"
+        n=$((n + 1))
+    done
+    tmp="${out%.mp4}.partial"
 
     src_bytes=$(stat -c%s "$src" 2>/dev/null) || { echo "Error: cannot read $src"; return 1; }
     free_bytes=$(df -PB1 "$SHRINK_DIR" | awk 'NR==2 { print $4 }')
@@ -252,20 +316,29 @@ shrink_video() {
         return 1
     fi
 
-    if ! ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of csv=p=0 "$src" 2>/dev/null | grep -q .; then
-        echo "Error: $src has no readable video stream."
-        return 1
+    map_source_streams "$src"
+    if (( DROPPED_SUB_COUNT > 0 )); then
+        echo "Warning: $DROPPED_SUB_COUNT bitmap subtitle track(s) cannot be stored in MP4 and will be dropped."
+    fi
+    if (( ATTACHED_PIC_COUNT > 0 )); then
+        echo "Warning: embedded cover art ($ATTACHED_PIC_COUNT) is not kept in the shrunk file."
     fi
 
     audio_opt=$(audio_codec_option "$src")
-    local audio_args=()
     case "$audio_opt" in
         copy) audio_args=(-c:a copy) ;;
         aac) audio_args=(-c:a aac -b:a 256k) ;;
         none) audio_args=(-an) ;;
     esac
 
-    echo "Shrinking with H.265 CRF $crf (preset medium, audio: $audio_opt)"
+    video_args=(-c:v libx265 -preset medium -tag:v hvc1)
+    if (( crf == 0 )); then
+        video_args+=(-x265-params lossless=1)
+        echo "Shrinking with H.265 lossless mode (pixel-identical output, audio: $audio_opt)"
+    else
+        video_args+=(-crf "$crf")
+        echo "Shrinking with H.265 CRF $crf (preset medium, audio: $audio_opt)"
+    fi
     echo "Source: $(human_size "$src_bytes")  ->  $out"
     echo "Large recordings take a long time on a phone. Keep Termux in the foreground."
 
@@ -273,9 +346,9 @@ shrink_video() {
     trap 'rm -f "$tmp"; echo; echo "Shrink cancelled."; exit 130' INT TERM
 
     if ! ffmpeg -hide_banner -loglevel warning -stats -y -i "$src" \
-        -map 0:v:0 -map 0:a? -map_metadata 0 \
-        -c:v libx265 -crf "$crf" -preset medium -tag:v hvc1 \
-        "${audio_args[@]}" \
+        "${MAP_ARGS[@]}" -map_metadata 0 \
+        "${video_args[@]}" "${audio_args[@]}" \
+        -c:s mov_text \
         -movflags +faststart \
         -f mp4 "$tmp"; then
         rm -f "$tmp"
@@ -291,7 +364,12 @@ shrink_video() {
         return 1
     fi
 
-    mv -f "$tmp" "$out" || { echo "Error: could not move output to $out"; rm -f "$tmp"; return 1; }
+    mv -n "$tmp" "$out"
+    if [[ -e "$tmp" || ! -f "$out" ]]; then
+        rm -f "$tmp"
+        echo "Error: could not write $out without replacing an existing file."
+        return 1
+    fi
 
     out_bytes=$(stat -c%s "$out")
     echo ""
