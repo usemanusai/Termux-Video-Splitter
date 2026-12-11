@@ -131,22 +131,203 @@ clear
 echo "Selected Video: $INPUT_VIDEO"
 echo "----------------------------------------------------------------"
 
-# ---------------------------------------------------------
-# FRAME EXTRACTION
-# ---------------------------------------------------------
-while true; do
-    read -r -p "Screenshot interval in milliseconds (default 500 = 2 FPS): " interval_ms
-    interval_ms=${interval_ms:-500}
-    if [[ "$interval_ms" =~ ^[1-9][0-9]*$ ]]; then break; fi
-    echo "Please enter a positive whole number of milliseconds."
-done
+SHRINK_DIR="$WORKSPACE_DIR/shrunk"
+SHRUNK_VIDEO=""
 
-echo "Clearing old frames..."
-rm -f "$FRAMES_DIR"/*.jpg
+require_tools() {
+    local tool
+    for tool in ffmpeg ffprobe; do
+        if ! command -v "$tool" >/dev/null 2>&1; then
+            echo "Error: $tool is not installed. Run: pkg install -y ffmpeg"
+            return 1
+        fi
+    done
+    if ! ffmpeg -hide_banner -encoders 2>/dev/null | grep -Eq '^[ A-Z.]*[[:space:]]libx265[[:space:]]'; then
+        echo "Error: this ffmpeg build has no libx265 encoder. Run: pkg install -y ffmpeg"
+        return 1
+    fi
+    return 0
+}
 
-echo "Extracting one frame every ${interval_ms} ms using ffmpeg..."
-ffmpeg -y -i "$INPUT_VIDEO" -vf "fps=1000/${interval_ms}" "$FRAMES_DIR/frame_%04d.jpg"
+prompt_action() {
+    local choice
+    while true; do
+        echo "What do you want to do with this video?"
+        echo "  [1] Extract screenshots"
+        echo "  [2] Shrink video size (re-encode to H.265)"
+        echo "  [3] Shrink video size, then extract screenshots from the original"
+        read -r -p "Choice [1]: " choice
+        choice=${choice:-1}
+        case "$choice" in
+            1|2|3) ACTION="$choice"; return 0 ;;
+            *) echo "Please enter 1, 2 or 3." ;;
+        esac
+    done
+}
 
-echo ""
-echo "Frame extraction complete. Frames saved to: $FRAMES_DIR"
-echo "You can now run: python build_dataset.py"
+prompt_interval_ms() {
+    while true; do
+        read -r -p "Screenshot interval in milliseconds (default 500 = 2 FPS): " interval_ms
+        interval_ms=${interval_ms:-500}
+        if [[ "$interval_ms" =~ ^[1-9][0-9]*$ ]]; then return 0; fi
+        echo "Please enter a positive whole number of milliseconds."
+    done
+}
+
+prompt_crf() {
+    local choice value
+    while true; do
+        echo "Shrink quality (x265 CRF: lower = higher quality, bigger file):"
+        echo "  [1] CRF 18  visually lossless, size depends on the footage (default)"
+        echo "  [2] CRF 22  much smaller, fine detail can soften"
+        echo "  [3] Custom  enter 0-51; 0 is mathematically lossless and usually LARGER than the source"
+        read -r -p "Choice [1]: " choice
+        choice=${choice:-1}
+        case "$choice" in
+            1) CRF=18; return 0 ;;
+            2) CRF=22; return 0 ;;
+            3)
+                while true; do
+                    read -r -p "CRF (0-51): " value
+                    if [[ "$value" =~ ^([0-9]|[1-4][0-9]|5[01])$ ]]; then
+                        CRF=$value
+                        return 0
+                    fi
+                    echo "Please enter a whole number from 0 to 51."
+                done
+                ;;
+            *) echo "Please enter 1, 2 or 3." ;;
+        esac
+    done
+}
+
+audio_codec_option() {
+    local src="$1" codec
+    codec=$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of csv=p=0 "$src" 2>/dev/null | head -n1)
+    case "$codec" in
+        aac|mp3|ac3|eac3|alac) echo "copy" ;;
+        "") echo "none" ;;
+        *) echo "aac" ;;
+    esac
+}
+
+human_size() {
+    numfmt --to=iec --suffix=B "$1" 2>/dev/null || echo "$1 bytes"
+}
+
+verify_shrunk_output() {
+    local src="$1" out="$2" src_dur out_dur out_video
+    out_video=$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of csv=p=0 "$out" 2>/dev/null | head -n1)
+    if [[ "$out_video" != "hevc" ]]; then
+        echo "Verification failed: output has no HEVC video stream."
+        return 1
+    fi
+    src_dur=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$src" 2>/dev/null)
+    out_dur=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$out" 2>/dev/null)
+    if [[ -z "$src_dur" || -z "$out_dur" ]]; then
+        echo "Verification failed: could not read durations."
+        return 1
+    fi
+    if ! awk -v a="$src_dur" -v b="$out_dur" 'BEGIN { d = a - b; if (d < 0) d = -d; exit !(d <= 0.5) }'; then
+        echo "Verification failed: duration differs by more than 0.5 s (source ${src_dur}s, output ${out_dur}s)."
+        return 1
+    fi
+    return 0
+}
+
+shrink_video() {
+    local src="$1" crf="$2" base out tmp audio_opt src_bytes free_bytes out_bytes
+    base=$(basename "${src%.*}")
+    while [[ "$base" =~ ^(.+)_crf[0-9]+$ ]]; do base="${BASH_REMATCH[1]}"; done
+    out="$SHRINK_DIR/${base}_crf${crf}.mp4"
+    tmp="$SHRINK_DIR/.${base}_crf${crf}.partial.mp4"
+
+    require_tools || return 1
+    mkdir -p "$SHRINK_DIR" || { echo "Error: cannot create $SHRINK_DIR"; return 1; }
+
+    src_bytes=$(stat -c%s "$src" 2>/dev/null) || { echo "Error: cannot read $src"; return 1; }
+    free_bytes=$(df -PB1 "$SHRINK_DIR" | awk 'NR==2 { print $4 }')
+    if (( free_bytes < src_bytes )); then
+        echo "Error: not enough free space. Need about $(human_size "$src_bytes"), have $(human_size "$free_bytes")."
+        return 1
+    fi
+
+    if ! ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of csv=p=0 "$src" 2>/dev/null | grep -q .; then
+        echo "Error: $src has no readable video stream."
+        return 1
+    fi
+
+    audio_opt=$(audio_codec_option "$src")
+    local audio_args=()
+    case "$audio_opt" in
+        copy) audio_args=(-c:a copy) ;;
+        aac) audio_args=(-c:a aac -b:a 256k) ;;
+        none) audio_args=(-an) ;;
+    esac
+
+    echo "Shrinking with H.265 CRF $crf (preset medium, audio: $audio_opt)"
+    echo "Source: $(human_size "$src_bytes")  ->  $out"
+    echo "Large recordings take a long time on a phone. Keep Termux in the foreground."
+
+    rm -f "$tmp"
+    trap 'rm -f "$tmp"; echo; echo "Shrink cancelled."; exit 130' INT TERM
+
+    if ! ffmpeg -hide_banner -loglevel warning -stats -y -i "$src" \
+        -map 0:v:0 -map 0:a? -map_metadata 0 \
+        -c:v libx265 -crf "$crf" -preset medium -tag:v hvc1 \
+        "${audio_args[@]}" \
+        -movflags +faststart \
+        -f mp4 "$tmp"; then
+        rm -f "$tmp"
+        trap - INT TERM
+        echo "Error: ffmpeg failed while shrinking."
+        return 1
+    fi
+
+    trap - INT TERM
+
+    if ! verify_shrunk_output "$src" "$tmp"; then
+        rm -f "$tmp"
+        return 1
+    fi
+
+    mv -f "$tmp" "$out" || { echo "Error: could not move output to $out"; rm -f "$tmp"; return 1; }
+
+    out_bytes=$(stat -c%s "$out")
+    echo ""
+    echo "Shrink complete: $(human_size "$src_bytes") -> $(human_size "$out_bytes")"
+    awk -v a="$src_bytes" -v b="$out_bytes" 'BEGIN { printf "Size change: %.1f%% (%s)\n", (1 - b / a) * 100, (b < a ? "smaller" : "NOT smaller than source") }'
+    echo "Saved to: $out"
+    SHRUNK_VIDEO="$out"
+    return 0
+}
+
+extract_screenshots() {
+    local src="$1" interval="$2"
+    echo "Clearing old frames..."
+    rm -f "$FRAMES_DIR"/*.jpg
+
+    echo "Extracting one frame every ${interval} ms using ffmpeg..."
+    ffmpeg -y -i "$src" -vf "fps=1000/${interval}" "$FRAMES_DIR/frame_%04d.jpg"
+}
+
+prompt_action
+
+if [[ "$ACTION" == "2" || "$ACTION" == "3" ]]; then
+    prompt_crf
+fi
+
+if [[ "$ACTION" == "1" || "$ACTION" == "3" ]]; then
+    prompt_interval_ms
+fi
+
+if [[ "$ACTION" == "2" || "$ACTION" == "3" ]]; then
+    shrink_video "$INPUT_VIDEO" "$CRF" || exit 1
+fi
+
+if [[ "$ACTION" == "1" || "$ACTION" == "3" ]]; then
+    extract_screenshots "$INPUT_VIDEO" "$interval_ms"
+    echo ""
+    echo "Frame extraction complete. Frames saved to: $FRAMES_DIR"
+    echo "You can now run: python build_dataset.py"
+fi
