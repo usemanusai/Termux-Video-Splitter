@@ -26,7 +26,7 @@ mkdir -p "$FRAMES_DIR"
 cd "$WORKSPACE_DIR"
 
 echo ""
-echo "Scanning entire phone for video files (mp4, m4v, mov, mkv, webm, 3gp, avi, ts) and sorting by newest..."
+echo "Scanning entire phone for video files (mp4, m4v, mov, mkv, webm, 3gp, avi) and sorting by newest..."
 echo "(This may take a minute depending on storage size)"
 
 # Safely find all mp4s, get their timestamps, sort by newest (-r -n), and handle spaces
@@ -35,7 +35,7 @@ while IFS= read -r -d $'\0'; do
     # Remove the timestamp from the beginning of the string to just get the file path
     filepath="${REPLY#* }"
     files+=("$filepath")
-done < <(find "$HOME" /storage/emulated/0 -type f \( -iname "*.mp4" -o -iname "*.m4v" -o -iname "*.mov" -o -iname "*.mkv" -o -iname "*.webm" -o -iname "*.3gp" -o -iname "*.avi" -o -iname "*.ts" \) -printf '%T@ %p\0' 2>/dev/null | sort -z -r -n)
+done < <(find "$HOME" /storage/emulated/0 -type f \( -iname "*.mp4" -o -iname "*.m4v" -o -iname "*.mov" -o -iname "*.mkv" -o -iname "*.webm" -o -iname "*.3gp" -o -iname "*.avi" \) -printf '%T@ %p\0' 2>/dev/null | sort -z -r -n)
 
 total=${#files[@]}
 
@@ -386,7 +386,10 @@ extract_screenshots() {
     rm -f "$FRAMES_DIR"/*.jpg
 
     echo "Extracting one frame every ${interval} ms using ffmpeg..."
-    ffmpeg -y -i "$src" -vf "fps=1000/${interval}" "$FRAMES_DIR/frame_%04d.jpg"
+    if ! ffmpeg -y -i "$src" -vf "fps=1000/${interval}" "$FRAMES_DIR/frame_%04d.jpg"; then
+        echo "Error: frame extraction failed for $src."
+        return 1
+    fi
 }
 
 prompt_action
@@ -404,7 +407,7 @@ if [[ "$ACTION" == "2" || "$ACTION" == "3" ]]; then
 fi
 
 if [[ "$ACTION" == "1" || "$ACTION" == "3" ]]; then
-    extract_screenshots "$INPUT_VIDEO" "$interval_ms"
+    extract_screenshots "$INPUT_VIDEO" "$interval_ms" || exit 1
     echo ""
     echo "Frame extraction complete. Frames saved to: $FRAMES_DIR"
     echo "You can now run: python build_dataset.py"
