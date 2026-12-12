@@ -399,7 +399,7 @@ def test_a_transient_failure_of_a_full_group_claims_no_refusals(tmp_path):
 
     class Gone:
         async def handle_RCPT(self, server, session, envelope, address, rcpt_options):
-            assert False, "no connection should reach the server"
+            raise AssertionError("no connection should reach the server")
 
         async def handle_DATA(self, server, session, envelope):
             return "250 OK"
@@ -433,6 +433,80 @@ def test_a_transient_failure_of_a_full_group_claims_no_refusals(tmp_path):
     queued = store.pending("mail", 10, 10**13)
     wider._seed_pending(queued)
     assert wider._pending.get(artifact_id) is None, "the item goes to the whole current list"
+    store.close()
+
+
+def test_a_data_phase_4xx_on_a_partial_group_keeps_its_waiting_set(tmp_path):
+    """A retry result that means something carries the set it means."""
+    from screen_timeline.store import Store
+
+    store = Store(tmp_path / "queue.db")
+    session_dir = tmp_path / "sessions" / "s1"
+    (session_dir / "frames").mkdir(parents=True, exist_ok=True)
+    store.create_session("s1", "live", session_dir, 1000)
+    (session_dir / "frames" / "f000001.jpg").write_bytes(b"\xff\xd8 frame")
+    artifact_id = store.add_artifact("s1", "frame", "frames/f000001.jpg", 11, "d" * 64, 1000, "caption", "held")
+    store.release([artifact_id], {"frame": ["mail"]})
+
+    controller_module = pytest.importorskip("aiosmtpd.controller")
+
+    class Flaky:
+        def __init__(self):
+            self.refusing = {"other@example.com"}
+            self.fail_data = False
+
+        async def handle_RCPT(self, server, session, envelope, address, rcpt_options):
+            if address in self.refusing:
+                return "452 4.2.2 mailbox full"
+            envelope.rcpt_tos.append(address)
+            return "250 OK"
+
+        async def handle_DATA(self, server, session, envelope):
+            if self.fail_data:
+                return "421 4.2.1 service not available"
+            return "250 OK"
+
+    import socket
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    handler = Flaky()
+    controller = controller_module.Controller(handler, hostname="127.0.0.1", port=port, ready_timeout=10)
+    controller.start()
+
+    sink = EmailSink({
+        "name": "mail", "type": "email", "smtp_host": "127.0.0.1", "smtp_port": port, "security": "none",
+        "sender": "phone@example.com", "recipients": ["me@example.com", "other@example.com"], "max_batch_mb": 1,
+    })
+    # First attempt: me accepted, other refused temporarily.
+    first = sink.send(make_items(tmp_path, 1))
+    assert first[1].state == {"refused_recipients": ["other@example.com"]}
+    store.mark_retry(artifact_id, "mail", first[1].error, first[1].retry_after_s,
+                     pending_state=json.dumps(first[1].state))
+
+    # Second attempt: the retry to other@example.com gets past RCPT (the
+    # refusal has cleared) but the message itself is rejected with a
+    # temporary 421.
+    handler.refusing = set()
+    handler.fail_data = True
+    second = sink.send(make_items(tmp_path, 1))
+    assert not second[1].ok and not second[1].permanent
+    assert second[1].state == {"refused_recipients": ["other@example.com"]}, (
+        "the retry still waits for the refused recipient, nobody else"
+    )
+    store.mark_retry(artifact_id, "mail", second[1].error, second[1].retry_after_s,
+                     pending_state=json.dumps(second[1].state))
+    controller.stop()
+
+    restarted = EmailSink({
+        "name": "mail", "type": "email", "smtp_host": "127.0.0.1", "security": "none",
+        "sender": "phone@example.com", "recipients": ["me@example.com", "other@example.com"], "max_batch_mb": 1,
+    })
+    restarted._seed_pending(store.pending("mail", 10, 10**13))
+    assert restarted._pending[artifact_id] == frozenset({"other@example.com"}), (
+        "a restart must not mail the attachment to me@example.com a second time"
+    )
     store.close()
 
 

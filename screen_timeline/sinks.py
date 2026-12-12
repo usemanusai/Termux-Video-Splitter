@@ -1075,7 +1075,20 @@ class EmailSink(Sink):
                 return results
             permanent = 500 <= error.smtp_code < 600 and len(group) == 1
             detail = f"SMTP {error.smtp_code}"
-            return {item.id: Result(False, detail, permanent=permanent) for item in group}
+            # A DATA-phase rejection delivered nothing to this group. When the
+            # group is a subset of the recipients (an earlier partial refusal
+            # narrowed it), the other recipients already have the files, so
+            # the waiting set travels with the retry; a group that was the
+            # whole list records none, because the configured list as it is
+            # then is exactly who has not received the message.
+            waiting = frozenset(addresses)
+            if waiting >= frozenset(self.recipients):
+                waiting = frozenset()
+            carried = {"refused_recipients": sorted(waiting)} if waiting and not permanent else None
+            return {
+                item.id: Result(False, detail, permanent=permanent, state=carried)
+                for item in group
+            }
         except (smtplib.SMTPException, OSError) as error:
             raise SinkUnavailable(f"sending failed: {error}", retry_after_s=60) from None
         finally:
