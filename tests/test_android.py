@@ -151,3 +151,15 @@ def test_a_probe_distinguishes_a_live_device_from_a_listed_one(device):
     calls = world.recorded()
     assert any("192.168.1.5:40000" in call for call in calls)
     assert any("192.168.1.5:40001" in call for call in calls)
+
+
+def test_a_device_that_rejects_exec_out_but_answers_shell_is_found(device):
+    """A restricted exec-out transport must not hide a working device."""
+    from screen_timeline.android import DeviceShell, find_device
+
+    device().ready("192.168.1.5:41234").rejects("exec-out")
+
+    serial, _attempts = find_device("192.168.1.5:41234")
+
+    assert serial == "192.168.1.5:41234", "the shell transport proves the device is alive"
+    assert DeviceShell("adb", serial).usable()

@@ -13,8 +13,10 @@ from pathlib import Path
 import pytest
 
 from screen_timeline import receiver
+from screen_timeline.store import Artifact
 from screen_timeline.sinks import (
     EmailSink,
+    _redirect_allowed,
     HttpSink,
     LocalSink,
     RcloneSink,
@@ -26,7 +28,6 @@ from screen_timeline.sinks import (
     split_ssh_target,
     validate_sink_options,
 )
-from screen_timeline.store import Artifact
 
 TOKEN = "test-token-0123456789abcdef"
 BOT_TOKEN = "123456789:" + "A" * 35
@@ -138,6 +139,388 @@ def test_http_sink_uploads_to_the_receiver(tmp_path, upload_server):
     for item in items:
         assert (received / item.session_id / item.rel_path).read_bytes() == Path(item.path).read_bytes()
     assert not list(received.rglob("*.partial"))
+
+
+@pytest.fixture()
+def redirect_server():
+    """An HTTP server that redirects PUTs once, then accepts them."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Redirector(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        requests: list[str] = []
+        authorizations: list[str] = []
+        location = "/real/upload?signature=abc123"
+
+        def log_message(self, *args):
+            pass
+
+        def do_PUT(self):  # noqa: N802
+            self.requests.append(self.path)
+            self.authorizations.append(self.headers.get("Authorization", ""))
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            if self.path.startswith("/moved"):
+                self.send_response(307)
+                self.send_header("Location", self.location)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(201)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Redirector)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    Redirector.requests.clear()
+    Redirector.authorizations.clear()
+    port = server.server_address[1]
+    yield port, Redirector
+    server.shutdown()
+    server.server_close()
+
+
+def test_a_same_host_redirect_keeps_the_token_path_and_query(tmp_path, redirect_server):
+    port, handler = redirect_server
+    # The upload lands under /moved/... so the server answers with a redirect.
+    sink = HttpSink({"name": "server", "type": "http", "url": f"http://127.0.0.1:{port}/moved", "token": TOKEN})
+    items = make_items(tmp_path, 1)
+
+    results = sink.send(items)
+
+    assert results[1].ok
+    assert handler.requests[0].startswith("/moved/")
+    # The Location resolves against the request URL and its query string
+    # survives: the file went to the signed path the server named.
+    assert handler.requests[1] == "/real/upload?signature=abc123"
+    assert handler.authorizations == [f"Bearer {TOKEN}", f"Bearer {TOKEN}"], "the token travels with the redirect"
+
+
+def test_a_cross_origin_redirect_is_never_followed(tmp_path, redirect_server):
+    port, handler = redirect_server
+    other = receiver.make_server(tmp_path / "other", "127.0.0.1", 0, TOKEN, quiet=True)
+    threading.Thread(target=other.serve_forever, daemon=True).start()
+    try:
+        # The "redirect" points at the receiver on another port: another
+        # origin that must never see the token or the file.
+        handler.location = f"http://127.0.0.1:{other.server_address[1]}/steal"
+        sink = HttpSink({"name": "server", "type": "http", "url": f"http://127.0.0.1:{port}/moved", "token": TOKEN})
+        results = sink.send(make_items(tmp_path, 1))
+
+        assert not results[1].ok and results[1].permanent
+        assert "not followed" in results[1].error
+        assert handler.requests == ["/moved/20260101-000000-abcd/frames/f000001.jpg"], "only the original request ran"
+        assert not list((tmp_path / "other").rglob("*.jpg")), "nothing reached the other host"
+    finally:
+        other.shutdown()
+        other.server_close()
+
+
+def test_the_waiting_set_survives_a_restart_beyond_the_error_truncation(tmp_path):
+    """The refused recipients are kept as state, not parsed from a trimmed text."""
+    from screen_timeline.store import Store
+
+    store = Store(tmp_path / "queue.db")
+    session_dir = tmp_path / "sessions" / "s1"
+    (session_dir / "frames").mkdir(parents=True, exist_ok=True)
+    store.create_session("s1", "live", session_dir, 1000)
+    rel = "frames/f000001.jpg"
+    payload = b"\xff\xd8 frame"
+    (session_dir / rel).write_bytes(payload)
+    artifact_id = store.add_artifact(
+        "s1", "frame", rel, len(payload), "d" * 64, 1000, "caption", "held"
+    )
+    store.release([artifact_id], {"frame": ["mail"]})
+
+    many = [f"person{index:04d}@example.com" for index in range(30)]
+    # The diagnostic the queue keeps is truncated at 500 characters, which
+    # cuts the list after roughly twenty addresses; the structured state
+    # holds the complete set.
+    truncated_error = "mail server refused " + ", ".join(many)
+    assert len(truncated_error) > 500
+    store.mark_retry(
+        artifact_id, "mail", truncated_error, retry_after_s=600,
+        pending_state=json.dumps({"refused_recipients": many}),
+    )
+
+    sink = EmailSink({
+        "name": "mail", "type": "email", "smtp_host": "127.0.0.1", "security": "none",
+        "sender": "phone@example.com", "recipients": many, "max_batch_mb": 1,
+    })
+    queued = store.pending("mail", 10, 10**13)
+    sink._seed_pending(queued)
+
+    assert sink._pending[artifact_id] == frozenset(many), "all 30 refused recipients are waiting again"
+    store.close()
+
+
+def test_the_waiting_set_falls_back_to_the_error_text_for_old_queues(tmp_path):
+    """Items queued by an older build are still seeded from the diagnostic."""
+    from screen_timeline.store import Store
+
+    store = Store(tmp_path / "queue.db")
+    session_dir = tmp_path / "sessions" / "s1"
+    (session_dir / "frames").mkdir(parents=True, exist_ok=True)
+    store.create_session("s1", "live", session_dir, 1000)
+    rel = "frames/f000001.jpg"
+    (session_dir / rel).write_bytes(b"\xff\xd8 frame")
+    artifact_id = store.add_artifact("s1", "frame", rel, 11, "d" * 64, 1000, "caption", "held")
+    store.release([artifact_id], {"frame": ["mail"]})
+    store.mark_retry(artifact_id, "mail", "mail server refused other@example.com; may be delivered twice")
+
+    sink = EmailSink({
+        "name": "mail", "type": "email", "smtp_host": "127.0.0.1", "security": "none",
+        "sender": "phone@example.com", "recipients": ["me@example.com", "other@example.com"], "max_batch_mb": 1,
+    })
+    queued = store.pending("mail", 10, 10**13)
+    sink._seed_pending(queued)
+
+    assert sink._pending[artifact_id] == frozenset({"other@example.com"})
+    store.close()
+
+
+def test_a_transient_send_failure_keeps_the_waiting_set(tmp_path):
+    """A failure that carries no verdict must not clear the durable state."""
+    from screen_timeline.store import Store
+
+    store = Store(tmp_path / "queue.db")
+    session_dir = tmp_path / "sessions" / "s1"
+    (session_dir / "frames").mkdir(parents=True, exist_ok=True)
+    store.create_session("s1", "live", session_dir, 1000)
+    (session_dir / "frames" / "f000001.jpg").write_bytes(b"\xff\xd8 frame")
+    artifact_id = store.add_artifact("s1", "frame", "frames/f000001.jpg", 11, "d" * 64, 1000, "caption", "held")
+    store.release([artifact_id], {"frame": ["mail"]})
+
+    controller_module = pytest.importorskip("aiosmtpd.controller")
+
+    class Refuse:
+        def __init__(self):
+            self.refusing = {"other@example.com"}
+
+        async def handle_RCPT(self, server, session, envelope, address, rcpt_options):
+            if address in self.refusing:
+                return "452 4.2.2 mailbox full"
+            envelope.rcpt_tos.append(address)
+            return "250 OK"
+
+        async def handle_DATA(self, server, session, envelope):
+            return "250 OK"
+
+    import socket
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    handler = Refuse()
+    controller = controller_module.Controller(handler, hostname="127.0.0.1", port=port, ready_timeout=10)
+    controller.start()
+
+    sink = EmailSink({
+        "name": "mail", "type": "email", "smtp_host": "127.0.0.1", "smtp_port": port, "security": "none",
+        "sender": "phone@example.com", "recipients": ["me@example.com", "other@example.com"], "max_batch_mb": 1,
+    })
+    # First attempt: me accepted, other refused temporarily.
+    first = sink.send(make_items(tmp_path, 1))
+    assert not first[1].ok and first[1].state == {"refused_recipients": ["other@example.com"]}
+    store.mark_retry(artifact_id, "mail", first[1].error, first[1].retry_after_s,
+                     pending_state=json.dumps(first[1].state))
+
+    # Second attempt: the server is gone entirely. No delivery happened, so
+    # the waiting set travels with the result unchanged.
+    controller.stop()
+    second = sink.send(make_items(tmp_path, 1))
+    assert not second[1].ok
+    assert second[1].state == {"refused_recipients": ["other@example.com"]}
+    store.mark_retry(artifact_id, "mail", second[1].error, second[1].retry_after_s,
+                     pending_state=json.dumps(second[1].state))
+
+    # A restart must still wait for other@example.com only.
+    restarted = EmailSink({
+        "name": "mail", "type": "email", "smtp_host": "127.0.0.1", "security": "none",
+        "sender": "phone@example.com", "recipients": ["me@example.com", "other@example.com"], "max_batch_mb": 1,
+    })
+    restarted._seed_pending(store.pending("mail", 10, 10**13))
+    assert restarted._pending[artifact_id] == frozenset({"other@example.com"}), (
+        "the transient failure must not widen the retry back to everyone"
+    )
+
+    # A retry result without a verdict clears the stored set: the sink says
+    # nothing is waiting, and a stale set (a recipient removed and later
+    # re-added) must never narrow a later attempt. The sink itself carries
+    # the set on every retry that means one.
+    store.mark_retry(artifact_id, "mail", "sending failed: connection dropped", 60)
+    assert store.pending("mail", 10, 10**13)[0].pending_state == "", (
+        "an empty verdict clears the waiting set so it cannot go stale"
+    )
+    store.close()
+
+
+def test_the_state_survives_even_a_very_long_refusal_list(tmp_path):
+    """The durable set is stored whole, whatever its size."""
+    from screen_timeline.store import Store
+
+    store = Store(tmp_path / "queue.db")
+    session_dir = tmp_path / "sessions" / "s1"
+    (session_dir / "frames").mkdir(parents=True, exist_ok=True)
+    store.create_session("s1", "live", session_dir, 1000)
+    (session_dir / "frames" / "f000001.jpg").write_bytes(b"\xff\xd8 frame")
+    artifact_id = store.add_artifact("s1", "frame", "frames/f000001.jpg", 11, "d" * 64, 1000, "caption", "held")
+    store.release([artifact_id], {"frame": ["mail"]})
+
+    many = [f"person{index:04d}@example.com" for index in range(700)]
+    state = json.dumps({"refused_recipients": many})
+    assert len(state) > 16384, "the test needs a set the old cap would have truncated"
+    store.mark_retry(artifact_id, "mail", "mail server refused many", 600.0, pending_state=state)
+
+    queued = store.pending("mail", 10, 10**13)
+    assert queued[0].pending_state == state, "the stored state is byte-identical"
+    sink = EmailSink({
+        "name": "mail", "type": "email", "smtp_host": "127.0.0.1", "security": "none",
+        "sender": "phone@example.com", "recipients": many, "max_batch_mb": 1,
+    })
+    sink._seed_pending(queued)
+    assert sink._pending[artifact_id] == frozenset(many)
+    store.close()
+
+
+def test_a_transient_failure_of_a_full_group_claims_no_refusals(tmp_path):
+    """Nothing was delivered, so the waiting set is the configured list as it is then."""
+    from screen_timeline.store import Store
+
+    store = Store(tmp_path / "queue.db")
+    session_dir = tmp_path / "sessions" / "s1"
+    (session_dir / "frames").mkdir(parents=True, exist_ok=True)
+    store.create_session("s1", "live", session_dir, 1000)
+    (session_dir / "frames" / "f000001.jpg").write_bytes(b"\xff\xd8 frame")
+    artifact_id = store.add_artifact("s1", "frame", "frames/f000001.jpg", 11, "d" * 64, 1000, "caption", "held")
+    store.release([artifact_id], {"frame": ["mail"]})
+
+    controller_module = pytest.importorskip("aiosmtpd.controller")
+
+    class Gone:
+        async def handle_RCPT(self, server, session, envelope, address, rcpt_options):
+            raise AssertionError("no connection should reach the server")
+
+        async def handle_DATA(self, server, session, envelope):
+            return "250 OK"
+
+    import socket
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    controller = controller_module.Controller(Gone(), hostname="127.0.0.1", port=port, ready_timeout=10)
+    controller.start()
+    sink = EmailSink({
+        "name": "mail", "type": "email", "smtp_host": "127.0.0.1", "smtp_port": port, "security": "none",
+        "sender": "phone@example.com", "recipients": ["me@example.com", "other@example.com"], "max_batch_mb": 1,
+    })
+    first = sink.send(make_items(tmp_path, 1))
+    controller.stop()
+
+    assert not first[1].ok
+    assert first[1].state is None, "nobody refused: the item is not waiting on a subset"
+    store.mark_retry(artifact_id, "mail", first[1].error, first[1].retry_after_s,
+                     pending_state=json.dumps(first[1].state) if first[1].state else "")
+    assert store.pending("mail", 10, 10**13)[0].pending_state == ""
+
+    # A recipient added while the item waited must still receive it.
+    wider = EmailSink({
+        "name": "mail", "type": "email", "smtp_host": "127.0.0.1", "security": "none",
+        "sender": "phone@example.com",
+        "recipients": ["me@example.com", "other@example.com", "new@example.com"], "max_batch_mb": 1,
+    })
+    queued = store.pending("mail", 10, 10**13)
+    wider._seed_pending(queued)
+    assert wider._pending.get(artifact_id) is None, "the item goes to the whole current list"
+    store.close()
+
+
+def test_a_data_phase_4xx_on_a_partial_group_keeps_its_waiting_set(tmp_path):
+    """A retry result that means something carries the set it means."""
+    from screen_timeline.store import Store
+
+    store = Store(tmp_path / "queue.db")
+    session_dir = tmp_path / "sessions" / "s1"
+    (session_dir / "frames").mkdir(parents=True, exist_ok=True)
+    store.create_session("s1", "live", session_dir, 1000)
+    (session_dir / "frames" / "f000001.jpg").write_bytes(b"\xff\xd8 frame")
+    artifact_id = store.add_artifact("s1", "frame", "frames/f000001.jpg", 11, "d" * 64, 1000, "caption", "held")
+    store.release([artifact_id], {"frame": ["mail"]})
+
+    controller_module = pytest.importorskip("aiosmtpd.controller")
+
+    class Flaky:
+        def __init__(self):
+            self.refusing = {"other@example.com"}
+            self.fail_data = False
+
+        async def handle_RCPT(self, server, session, envelope, address, rcpt_options):
+            if address in self.refusing:
+                return "452 4.2.2 mailbox full"
+            envelope.rcpt_tos.append(address)
+            return "250 OK"
+
+        async def handle_DATA(self, server, session, envelope):
+            if self.fail_data:
+                return "421 4.2.1 service not available"
+            return "250 OK"
+
+    import socket
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    handler = Flaky()
+    controller = controller_module.Controller(handler, hostname="127.0.0.1", port=port, ready_timeout=10)
+    controller.start()
+
+    sink = EmailSink({
+        "name": "mail", "type": "email", "smtp_host": "127.0.0.1", "smtp_port": port, "security": "none",
+        "sender": "phone@example.com", "recipients": ["me@example.com", "other@example.com"], "max_batch_mb": 1,
+    })
+    # First attempt: me accepted, other refused temporarily.
+    first = sink.send(make_items(tmp_path, 1))
+    assert first[1].state == {"refused_recipients": ["other@example.com"]}
+    store.mark_retry(artifact_id, "mail", first[1].error, first[1].retry_after_s,
+                     pending_state=json.dumps(first[1].state))
+
+    # Second attempt: the retry to other@example.com gets past RCPT (the
+    # refusal has cleared) but the message itself is rejected with a
+    # temporary 421.
+    handler.refusing = set()
+    handler.fail_data = True
+    second = sink.send(make_items(tmp_path, 1))
+    assert not second[1].ok and not second[1].permanent
+    assert second[1].state == {"refused_recipients": ["other@example.com"]}, (
+        "the retry still waits for the refused recipient, nobody else"
+    )
+    store.mark_retry(artifact_id, "mail", second[1].error, second[1].retry_after_s,
+                     pending_state=json.dumps(second[1].state))
+    controller.stop()
+
+    restarted = EmailSink({
+        "name": "mail", "type": "email", "smtp_host": "127.0.0.1", "security": "none",
+        "sender": "phone@example.com", "recipients": ["me@example.com", "other@example.com"], "max_batch_mb": 1,
+    })
+    restarted._seed_pending(store.pending("mail", 10, 10**13))
+    assert restarted._pending[artifact_id] == frozenset({"other@example.com"}), (
+        "a restart must not mail the attachment to me@example.com a second time"
+    )
+    store.close()
+
+
+def test_the_redirect_guard_rules():
+    import urllib.parse
+
+    https = urllib.parse.urlsplit("https://shots.example.com/ingest")
+    http = urllib.parse.urlsplit("http://shots.example.com/ingest")
+    assert _redirect_allowed(http, urllib.parse.urlsplit("https://shots.example.com/ingest/x"))
+    assert _redirect_allowed(http, urllib.parse.urlsplit("http://shots.example.com:80/ingest/x?signature=1"))
+    assert not _redirect_allowed(https, urllib.parse.urlsplit("http://shots.example.com/ingest/x")), "no TLS downgrade"
+    assert not _redirect_allowed(https, urllib.parse.urlsplit("https://other.example.com/ingest/x")), "no other host"
+    assert not _redirect_allowed(http, urllib.parse.urlsplit("http://shots.example.com:9/ingest/x")), "no other port"
+    assert not _redirect_allowed(http, urllib.parse.urlsplit("ftp://shots.example.com/x"))
 
 
 def test_http_sink_wrong_token_pauses_the_destination(tmp_path, upload_server):
@@ -577,8 +960,95 @@ def test_email_sink_keeps_earlier_group_results_when_a_later_group_fails(tmp_pat
     assert results[waiting.id].ok, "the group that finished first keeps its delivery"
     assert not results[fresh.id].ok
     assert results[fresh.id].retry_after_s == 60
-    assert sink._pending[fresh.id] == frozenset({"me@example.com", "other@example.com"})
+    # The failed group went to every recipient, so nothing was refused: the
+    # next attempt goes to the whole list again, not to a frozen subset.
+    assert sink._pending.get(fresh.id) is None
     assert sink._pending.get(waiting.id) is None
+
+
+def test_email_sink_remembers_refused_recipients_across_a_restart(tmp_path, refusing_smtp_server):
+    """The refusal is stored with the item, so a restart cannot re-mail everyone."""
+    from screen_timeline.store import Store
+
+    port, handler = refusing_smtp_server
+    handler.code = "452 4.2.2 mailbox full"
+    items = make_items(tmp_path, 1)
+    sink = EmailSink({
+        "name": "mail", "type": "email", "smtp_host": "127.0.0.1", "smtp_port": port, "security": "none",
+        "sender": "phone@example.com", "recipients": ["me@example.com", "bad@example.com"], "max_batch_mb": 1,
+    })
+    first = sink.send(items)
+    assert not first[1].ok and not first[1].permanent
+    assert "bad@example.com" in first[1].error
+
+    # The queue recorded the refusal on the item; a new sink (as after a
+    # restart) must pick it up instead of starting from the full list.
+    store = Store(tmp_path / "queue.db")
+    session_dir = items[0].session_dir
+    try:
+        store.create_session("s1", "live", session_dir, 0)
+    except Exception:
+        pass  # the artifact row below reuses the session row
+    artifact_id = store.add_artifact(
+        "s1", "frame", items[0].rel_path, items[0].bytes, items[0].sha256, 0, "", "ready"
+    )
+    store.release([artifact_id], {"frame": ["mail"]})
+    store.mark_retry(artifact_id, "mail", first[1].error, 0)
+    record = store.pending("mail", 10, 10**15)[0]
+    store.close()
+    assert "bad@example.com" in record.last_error
+
+    restarted = EmailSink({
+        "name": "mail", "type": "email", "smtp_host": "127.0.0.1", "smtp_port": port, "security": "none",
+        "sender": "phone@example.com", "recipients": ["me@example.com", "bad@example.com"], "max_batch_mb": 1,
+    })
+    handler.refusing = False
+    handler.messages.clear()
+    retried = restarted.send([record])
+    assert retried[record.id].ok
+    assert handler.messages[0][1] == ["bad@example.com"], "only the refused recipient is mailed after a restart"
+
+
+def test_http_sink_follows_one_redirect(tmp_path):
+    """A moved server is not a permanent failure for every file."""
+    import http.server
+    import threading
+
+    moved = http.server.BaseHTTPRequestHandler
+    hits: list[str] = []
+
+    class Redirect(moved):
+        def do_PUT(self):
+            hits.append(self.path)
+            if self.path.startswith("/moved/"):
+                length = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(length)
+                self.send_response(201)
+                self.end_headers()
+                self.wfile.write(b"ok")
+                return
+            self.send_response(301)
+            self.send_header("Location", "/moved" + self.path)
+            self.end_headers()
+
+    import socket
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Redirect)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        items = make_items(tmp_path, 1)
+        sink = HttpSink({
+            "name": "server", "type": "http", "url": f"http://127.0.0.1:{port}/ingest", "token": "t" * 20,
+        })
+        results = sink.send(items)
+        assert results[1].ok, "the redirect is followed and the file lands"
+        assert hits.count("/moved/ingest/20260101-000000-abcd/frames/f000001.jpg") == 1
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_email_sink_unreachable_server_is_unavailable(tmp_path):
@@ -601,3 +1071,38 @@ def test_build_sinks_skips_disabled_entries(tmp_path):
     ])
     assert [sink.name for sink in sinks] == ["a", "c"]
     assert sinks[1].accepts("doc") and not sinks[1].accepts("frame")
+
+
+def test_a_partial_refusal_is_remembered_in_full_after_a_restart(tmp_path):
+    """A refusal list the diagnostic text cannot hold must not lose recipients."""
+    from screen_timeline.store import Store
+
+    many = [f"person{i:04d}@example.com" for i in range(120)]
+    config = {
+        "name": "alerts", "type": "email",
+        "smtp_host": "mail.example.com", "recipients": many,
+        "sender": "recorder@example.com",
+    }
+    assert EmailSink.validate(config) == []
+    store = Store(tmp_path / "queue.db")
+    session_dir = tmp_path / "sessions" / "s1"
+    (session_dir / "frames").mkdir(parents=True, exist_ok=True)
+    store.create_session("s1", "live", session_dir, 1000)
+    (session_dir / "frames" / "f000001.jpg").write_bytes(b"\xff\xd8 frame")
+    artifact = store.add_artifact("s1", "frame", "frames/f000001.jpg", 11, "d" * 64, 1000, "caption", "held")
+    store.release([artifact], {"frame": [config["name"]]})
+    # The diagnostic the queue keeps is truncated at 500 characters, which
+    # holds barely twenty of the 120 addresses; the structured state carries
+    # the complete set.
+    store.mark_retry(
+        artifact, config["name"], "mail server refused " + ", ".join(many), 600.0,
+        pending_state=json.dumps({"refused_recipients": many}),
+    )
+
+    restarted = EmailSink(config)
+    items = store.pending(config["name"], 1, 10**13)
+    restarted._seed_pending(items)
+
+    waiting = restarted._pending[artifact]
+    assert waiting == set(many), f"{len(waiting)} of {len(many)} refused addresses remembered"
+    store.close()

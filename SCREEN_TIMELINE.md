@@ -50,7 +50,8 @@ Destinations are configured from the menu (**Settings and destinations**) and ca
 
 Every destination receives the same `<session id>/<relative path>` layout, so the bundle is identical
 everywhere. Deliveries are queued in SQLite, retried with exponential backoff, and survive restarts; a file is
-deleted locally only after the last destination confirmed it.
+deleted locally only after the last destination confirmed it. Destination names must be unique: the queue
+addresses each destination by name, so the setup menu refuses a name that is already in use.
 
 To receive uploads on a laptop or server, only `receiver.py` is needed there:
 
@@ -87,7 +88,10 @@ without the video, the phone, or this dashboard:
 
 Sessions can also be uploaded back into the library as a zip (browser form
 or `PUT /upload` with the bearer token), which is how bundles move between
-machines. Like `receiver.py`, the dashboard only needs Python 3.8.
+machines. Large uploads stream to disk instead of memory, a damaged or
+malformed zip answers with a clear 422 error instead of hanging, and staging
+folders a crashed upload left behind are cleaned at startup. Like
+`receiver.py`, the dashboard only needs Python 3.8.
 
 ## Reaching the phone
 

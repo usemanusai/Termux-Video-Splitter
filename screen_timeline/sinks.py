@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import logging
 import mimetypes
 import os
 import re
@@ -40,6 +41,8 @@ from pathlib import Path
 from typing import Any
 
 from .store import Artifact
+
+log = logging.getLogger("screen_timeline.sinks")
 
 SECRET_OPTIONS = frozenset({"bot_token", "password", "token"})
 KINDS = ("frame", "doc")
@@ -74,6 +77,10 @@ class Result:
     error: str = ""
     permanent: bool = False
     retry_after_s: float | None = None
+    # Structured delivery state to keep with the queued item across restarts.
+    # The email sink stores the full set of refused recipients here, because
+    # the queue truncates the diagnostic text the set was parsed from before.
+    state: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -483,6 +490,7 @@ class HttpSink(Sink):
             [base.path.rstrip("/"), urllib.parse.quote(item.session_id, safe="")]
             + [urllib.parse.quote(part, safe="") for part in item.rel_path.split("/")]
         )
+        query = base.query
         headers = self._headers()
         headers.update(
             {
@@ -495,16 +503,33 @@ class HttpSink(Sink):
                 "X-Screen-Timeline-Caption": urllib.parse.quote(item.caption, safe=" ,.:;()+-=/%#"),
             }
         )
-        connection = _http_connection(base, float(self.options["timeout_s"]), bool(self.options["verify_tls"]))
-        try:
-            with open(item.path, "rb") as body:
-                connection.request(self.options["method"], path, body=body, headers=headers)
-                response = connection.getresponse()
-                detail = response.read(400).decode("utf-8", "replace").strip()
-        except (OSError, http.client.HTTPException) as error:
-            raise SinkUnavailable(f"cannot reach {base.hostname}: {error}", retry_after_s=30) from error
-        finally:
-            connection.close()
+        # One redirect is followed: a server moved to https or a new path
+        # must not turn into a permanent failure for every file.
+        for attempt in range(2):
+            connection = _http_connection(base, float(self.options["timeout_s"]), bool(self.options["verify_tls"]))
+            try:
+                with open(item.path, "rb") as body:
+                    target = path + (f"?{query}" if query else "")
+                    connection.request(self.options["method"], target, body=body, headers=headers)
+                    response = connection.getresponse()
+                    detail = response.read(400).decode("utf-8", "replace").strip()
+            except (OSError, http.client.HTTPException) as error:
+                raise SinkUnavailable(f"cannot reach {base.hostname}: {error}", retry_after_s=30) from error
+            finally:
+                connection.close()
+            if response.status in (301, 302, 307, 308) and attempt == 0:
+                location = response.getheader("Location", "")
+                current = urllib.parse.urlunsplit((base.scheme, base.netloc, path, query, ""))
+                target = urllib.parse.urljoin(current, location)
+                parts = urllib.parse.urlsplit(target)
+                # The next request reuses the headers, bearer token included,
+                # so it may only go to the destination the user configured.
+                if _redirect_allowed(base, parts):
+                    base, path, query = parts, parts.path or "/", parts.query
+                    continue
+                detail = f"redirected to {location or 'an unspecified address'}; not followed"
+                break
+            break
         status = response.status
         if 200 <= status < 300:
             return Result(True)
@@ -542,6 +567,28 @@ class HttpSink(Sink):
         if response.status >= 500:
             raise SinkError(f"the server answered HTTP {response.status}")
         return f"{base.hostname} answered HTTP {response.status}"
+
+
+def _redirect_allowed(base: urllib.parse.SplitResult, target: urllib.parse.SplitResult) -> bool:
+    """May an authenticated upload follow this redirect?
+
+    The next request reuses the headers, bearer token included, so a redirect
+    may only stay within the destination the user configured: the same host,
+    never down from HTTPS to plain HTTP. An upgrade to HTTPS on the same host
+    is allowed on any port (the token is encrypted on the way), and a
+    redirect within the same scheme must also keep the effective port.
+    Anything else would hand the credentials and the recording to another
+    party.
+    """
+    if target.scheme not in ("http", "https") or not target.hostname:
+        return False
+    if base.scheme == "https" and target.scheme == "http":
+        return False  # a downgrade would send the token in the clear
+    if target.scheme != base.scheme:
+        return target.hostname == base.hostname  # an upgrade: TLS protects it
+    default = 443 if target.scheme == "https" else 80
+    same_port = (target.port or default) == (base.port or default)
+    return target.hostname == base.hostname and same_port
 
 
 def _multipart(fields: dict[str, str], files: dict[str, tuple[str, bytes, str]]) -> tuple[bytes, str]:
@@ -828,6 +875,60 @@ class EmailSink(Sink):
         # files twice, and items queued later still reach everyone.
         self._pending: dict[int, frozenset[str]] = {}
 
+    @staticmethod
+    def _refused_from_error(item: Artifact) -> frozenset[str]:
+        """The recipients a previous attempt could not deliver this item to.
+
+        The refusal is stored with the queued item (its delivery error), so
+        it survives a restart of the whole recorder. The wording is written
+        by :meth:`_send_group` and the addresses are validated on save, which
+        makes the parse safe.
+        """
+        error = item.last_error
+        marker = "mail server refused "
+        if marker not in error:
+            return frozenset()
+        addresses = error[error.index(marker) + len(marker) :].split(";")[0].strip()
+        return frozenset(
+            address.strip() for address in addresses.split(",") if address.strip() and _EMAIL.match(address.strip())
+        )
+
+    def _seed_pending(self, items: list[Artifact], sink_name: str = "") -> None:
+        """Restore the waiting sets of items this sink has not seen since a restart.
+
+        The structured state written with the last retry is the source of
+        truth: it holds the complete refused set, where the diagnostic text
+        the queue keeps may be truncated. The parse of that text stays as a
+        fallback for items queued by older builds.
+        """
+        for item in items:
+            if item.id in self._pending:
+                continue
+            refused: frozenset[str] = frozenset()
+            if item.pending_state:
+                try:
+                    data = json.loads(item.pending_state)
+                except ValueError:
+                    # The state is present but unreadable. Guessing from the
+                    # truncated diagnostic could seed a partial set and mark
+                    # the item done while recipients were missed, so it is
+                    # left alone: the next attempt goes to everyone, which
+                    # duplicates instead of losing.
+                    log.warning(
+                        "unreadable delivery state for %s at %s; retrying to every recipient",
+                        item.rel_path, sink_name,
+                    )
+                    continue
+                if isinstance(data, dict) and isinstance(data.get("refused_recipients"), list):
+                    refused = frozenset(
+                        address for address in data["refused_recipients"]
+                        if isinstance(address, str) and _EMAIL.match(address)
+                    )
+            if not refused:
+                refused = self._refused_from_error(item)
+            if refused and set(refused) <= set(self.recipients):
+                self._pending[item.id] = refused
+
     @property
     def recipients(self) -> list[str]:
         return list(self.options["recipients"])
@@ -880,6 +981,7 @@ class EmailSink(Sink):
         return client
 
     def send(self, items: list[Artifact]) -> dict[int, Result]:
+        self._seed_pending(items, str(self.options.get("name", "")))
         results: dict[int, Result] = {}
         chosen: list[Artifact] = []
         total = 0
@@ -914,9 +1016,22 @@ class EmailSink(Sink):
                 # One group failing must not throw away the verdicts the
                 # groups before it already earned: those items were sent and
                 # must not be mailed to everyone again on the next attempt.
+                # The waiting set travels with the result, but only when it
+                # is a real subset: a group that went to every recipient was
+                # delivered to nobody, so the right restart behaviour is the
+                # configured list as it is then, new recipients included.
+                waiting = frozenset(addresses)
+                if waiting >= frozenset(self.recipients):
+                    waiting = frozenset()
                 for item in group:
-                    self._pending[item.id] = frozenset(addresses)
-                    results[item.id] = Result(False, str(error), retry_after_s=error.retry_after_s)
+                    if waiting:
+                        self._pending[item.id] = waiting
+                    else:
+                        self._pending.pop(item.id, None)
+                    results[item.id] = Result(
+                        False, str(error), retry_after_s=error.retry_after_s,
+                        state={"refused_recipients": sorted(waiting)} if waiting else None,
+                    )
         return results
 
     def _send_group(self, session_id: str, group: list[Artifact], addresses: list[str], total: int) -> dict[int, Result]:
@@ -960,7 +1075,20 @@ class EmailSink(Sink):
                 return results
             permanent = 500 <= error.smtp_code < 600 and len(group) == 1
             detail = f"SMTP {error.smtp_code}"
-            return {item.id: Result(False, detail, permanent=permanent) for item in group}
+            # A DATA-phase rejection delivered nothing to this group. When the
+            # group is a subset of the recipients (an earlier partial refusal
+            # narrowed it), the other recipients already have the files, so
+            # the waiting set travels with the retry; a group that was the
+            # whole list records none, because the configured list as it is
+            # then is exactly who has not received the message.
+            waiting = frozenset(addresses)
+            if waiting >= frozenset(self.recipients):
+                waiting = frozenset()
+            carried = {"refused_recipients": sorted(waiting)} if waiting and not permanent else None
+            return {
+                item.id: Result(False, detail, permanent=permanent, state=carried)
+                for item in group
+            }
         except (smtplib.SMTPException, OSError) as error:
             raise SinkUnavailable(f"sending failed: {error}", retry_after_s=60) from None
         finally:
@@ -971,16 +1099,18 @@ class EmailSink(Sink):
         if refused:
             # The recipients that took the message have their copy; only they
             # are dropped from the next attempt for these items.
-            detail = "mail server refused " + ", ".join(sorted(refused))
+            detail = f"mail server refused {', '.join(sorted(refused))}; not delivered to everyone"
             retry = any(code // 100 == 4 for code, _ in refused.values())
             waiting = frozenset(refused)
+            carried = {"refused_recipients": sorted(waiting)} if retry else None
             for item in group:
                 if retry:
                     self._pending[item.id] = waiting
                 else:
                     self._pending.pop(item.id, None)
                 results[item.id] = Result(
-                    False, detail, permanent=not retry, retry_after_s=600 if retry else None
+                    False, detail, permanent=not retry, retry_after_s=600 if retry else None,
+                    state=carried,
                 )
             return results
         for item in group:

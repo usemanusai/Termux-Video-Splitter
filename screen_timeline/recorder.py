@@ -13,6 +13,7 @@ import logging
 import os
 import shutil
 import signal
+import sqlite3
 import subprocess
 import threading
 import time
@@ -306,10 +307,14 @@ class Recorder:
         for method in order:
             if method == "command":
                 if capture.command:
-                    fixed = list(capture.command)
                     # An explicit command is the user's own choice: there is
-                    # nothing to verify against this device.
-                    yield CapturePlan("command", None, lambda: list(fixed), None, {}, probe=False)
+                    # nothing to verify against this device. The list is
+                    # bound by value so a later loop pass cannot change what
+                    # an already yielded plan would run.
+                    command = list(capture.command)
+                    yield CapturePlan(
+                        "command", None, lambda command=command: list(command), None, {}, probe=False
+                    )
                 continue
             shell = self._shell_for(method)
             if shell is None:
@@ -325,14 +330,16 @@ class Recorder:
             device = {"model": facts.model, "release": facts.release, "sdk": facts.sdk, "screen": facts.screen}
             variants = capture_command_variants(capture, limit_s)
             previews = capture_command_variants(capture, PROBE_SECONDS)
-            for command, preview in zip(variants, previews):
+            # strict: the two lists are built by the same function and must
+            # stay aligned; a mismatch is a bug, not a shorter preview.
+            for command, preview in zip(variants, previews, strict=True):
                 yield CapturePlan(
                     method,
                     shell,
-                    lambda command=command: shell.argv(command, binary=True),
+                    lambda shell=shell, command=command: shell.argv(command, binary=True),
                     rotate_after,
                     device,
-                    preview=lambda preview=preview: shell.argv(preview, binary=True),
+                    preview=lambda shell=shell, preview=preview: shell.argv(preview, binary=True),
                 )
 
     def _shell_for(self, method: str) -> DeviceShell | None:
@@ -456,7 +463,7 @@ class Recorder:
                 self._drain()
                 return 0
             return self._record()
-        except (DeviceError, CaptureError, OSError, RuntimeError) as error:
+        except (DeviceError, CaptureError, OSError, RuntimeError, sqlite3.Error) as error:
             self.phase = "failed"
             self.error = str(error)
             log.error("recorder failed: %s", error)

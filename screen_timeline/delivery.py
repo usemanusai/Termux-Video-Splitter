@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -95,7 +96,10 @@ class DeliveryManager:
                 self._store.mark_failed(item.id, sink.name, result.error)
                 log.error("%s: %s will not be delivered: %s", sink.name, item.rel_path, result.error)
             else:
-                self._store.mark_retry(item.id, sink.name, result.error, result.retry_after_s)
+                self._store.mark_retry(
+                    item.id, sink.name, result.error, result.retry_after_s,
+                    pending_state=json.dumps(result.state) if result.state else "",
+                )
                 log.warning("%s: %s failed, will retry: %s", sink.name, item.rel_path, result.error)
 
     def _run(self, sink: Sink) -> None:

@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import threading
+from bisect import bisect_right
 from pathlib import Path
 from typing import Any
 
@@ -154,14 +155,17 @@ def build_timeline(journal: list[dict[str, Any]], tap_effect_ms: int) -> tuple[d
     transients = [e for e in journal if e["type"] == "transient"]
 
     def next_motion_after(ts: int) -> int | None:
-        for value in motion_starts:
-            if value > ts:
-                return value
-        return None
+        index = bisect_right(motion_starts, ts)
+        return motion_starts[index] if index < len(motion_starts) else None
 
     def changing_before(ts: int) -> int:
         """How long the screen had been changing when the frame at ``ts`` appeared."""
-        for start_ms, end_ms in spans:
+        # Motion spans never overlap (the detector runs one at a time), so
+        # the nearest span that starts at or before ``ts`` is the only one
+        # that can contain it.
+        index = bisect_right(motion_starts, ts) - 1
+        if index >= 0:
+            start_ms, end_ms = spans[index]
             if start_ms <= ts <= end_ms:
                 return ts - start_ms
         return 0

@@ -217,13 +217,21 @@ def candidate_serials(configured: str = "") -> list[str]:
 
 
 def probe_device(serial: str) -> bool:
-    """Does the device answer a real command, not merely appear in the list?"""
-    command = ["adb"] + (["-s", serial] if serial else []) + ["exec-out", f"echo {PROBE_WORD}"]
-    try:
-        result = _run(command, timeout=15)
-    except DeviceError:
-        return False
-    return PROBE_WORD in (result.stdout or "")
+    """Does the device answer a real command, not merely appear in the list?
+
+    ``exec-out`` is the transport capture needs, but a few builds restrict
+    it while ``shell`` still works; those get a second chance before the
+    address is written off.
+    """
+    base = ["adb"] + (["-s", serial] if serial else [])
+    for transport in ("exec-out", "shell"):
+        try:
+            result = _run(base + [transport, f"echo {PROBE_WORD}"], timeout=15)
+        except DeviceError:
+            continue
+        if PROBE_WORD in (result.stdout or ""):
+            return True
+    return False
 
 
 @dataclass(frozen=True)
