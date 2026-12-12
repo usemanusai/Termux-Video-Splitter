@@ -88,8 +88,20 @@ class Session:
         return read_jsonl(self.directory / "timeline.jsonl")
 
     def ocr_text(self, frame_id: str) -> str:
-        """The OCR text a consumer dropped for this frame, if any."""
+        """The OCR text a consumer dropped for this frame, if any.
+
+        The frame id comes from the bundle and the bundle is untrusted, so
+        anything that is not a plain frame id reads as no text rather than as
+        a path.
+        """
+        if not FRAME_ID.match(str(frame_id)):
+            return ""
         path = self.directory / OCR_DIR / f"{frame_id}.txt"
+        try:
+            resolved = path.resolve()
+            resolved.relative_to((self.directory / OCR_DIR).resolve())
+        except (OSError, ValueError):
+            return ""
         try:
             return path.read_text(encoding="utf-8").strip()
         except OSError:
@@ -191,6 +203,8 @@ def dataset_lines(session: Session) -> list[dict]:
                     "session_id": session.session_id,
                     "frame": frame_id,
                     "file": record.get("file"),
+                    "url": "/file/" + quote(session.session_id) + "/"
+                    + "/".join(quote(part) for part in str(record.get("file", "")).split("/")),
                     "t_ms": record.get("t_ms"),
                     "time": record.get("time"),
                     "class": record.get("class"),
@@ -272,8 +286,13 @@ def skill_document(session: Session) -> str:
                 pending = None
             current = str(record.get("id"))
         elif kind == "return":
-            # A return shows the earlier screen again without a new screenshot.
+            # A return shows the earlier screen again without a new
+            # screenshot; the touch that led back acted on that state.
             same = str(record.get("same_as") or "")
+            if pending is not None and current is not None and same in state_by_id:
+                entry = transitions.setdefault(pending, {"to": same, "count": 0})
+                entry["count"] = int(entry["count"]) + 1  # type: ignore[call-overload]
+                pending = None
             current = same if same in state_by_id else current
         elif kind == "touch" and record.get("effect") == "screen_changed":
             pending = (
@@ -448,14 +467,15 @@ def unpack_session_zip(root: Path, payload: bytes, replace: bool = False) -> tup
     if not SAFE_PART.match(session_id):
         raise ValueError(f"session id {session_id!r} is not a safe folder name")
     target = root / session_id
-    if target.exists():
-        if not replace:
-            raise ValueError(f"session {session_id} already exists; upload again with replace to overwrite it")
-        shutil.rmtree(target)
+    if target.exists() and not replace:
+        raise ValueError(f"session {session_id} already exists; upload again with replace to overwrite it")
     staging = root / f".{session_id}.uploading"
     if staging.exists():
         shutil.rmtree(staging)
     staging.mkdir(parents=True)
+    # The old session is only touched after the new one is completely on disk:
+    # a corrupt frame or a full disk must leave the original exactly as it was.
+    backup = root / f".{session_id}.previous"
     try:
         for name in names:
             clean = name[len(prefix):] if prefix else name
@@ -466,14 +486,30 @@ def unpack_session_zip(root: Path, payload: bytes, replace: bool = False) -> tup
                 raise ValueError(f"unsafe path inside the archive: {name!r}")
             destination = staging.joinpath(*parts)
             destination.parent.mkdir(parents=True, exist_ok=True)
-            with archive.open(name) as source, open(destination, "wb") as handle:
-                shutil.copyfileobj(source, handle)
+            try:
+                with archive.open(name) as source, open(destination, "wb") as handle:
+                    shutil.copyfileobj(source, handle)
+            except zipfile.BadZipFile as error:
+                # A corrupt entry (bad CRC, truncated stream) is a client
+                # error, and it must be reported, not crash the request.
+                raise ValueError(f"corrupt entry {name!r} in the archive: {error}") from None
         if not (staging / "manifest.json").is_file():
             raise ValueError("the unpacked session has no manifest.json")
-        os.replace(staging, target)
+        if backup.exists():
+            shutil.rmtree(backup)
+        if target.exists():
+            os.replace(target, backup)
+        try:
+            os.replace(staging, target)
+        except OSError:
+            if backup.exists() and not target.exists():
+                os.replace(backup, target)
+            raise
     finally:
         if staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
+        if backup.exists() and target.exists():
+            shutil.rmtree(backup, ignore_errors=True)
     directory_fs = os.open(str(root), os.O_RDONLY)
     try:
         os.fsync(directory_fs)
@@ -518,8 +554,18 @@ footer { padding: 16px 20px; color: color-mix(in srgb, CanvasText 60%, transpare
 
 
 def _escape(text: object) -> str:
+    """Escape for both element text and quoted attributes, single quotes too.
+
+    Bundle metadata is untrusted: a crafted manifest may carry quotes, angle
+    brackets and event-handler fragments in any string field.
+    """
     return (
-        str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+        str(text)
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+        .replace("'", "&#39;")
     )
 
 
@@ -550,10 +596,10 @@ def _session_rows(sessions: list[Session]) -> str:
             f"<td><a href='/session/{quote(session.session_id)}'>{_escape(session.session_id)}</a></td>"
             f"<td>{_escape(manifest.get('source', '?'))}</td>"
             f"<td>{duration:.0f} s</td>"
-            f"<td>{states} + {samples}</td>"
-            f"<td>{counts.get('returns', '?')}</td>"
-            f"<td>{counts.get('transients_removed', '?')}</td>"
-            f"<td>{counts.get('touches', '?')}</td>"
+            f"<td>{_escape(states)} + {_escape(samples)}</td>"
+            f"<td>{_escape(counts.get('returns', '?'))}</td>"
+            f"<td>{_escape(counts.get('transients_removed', '?'))}</td>"
+            f"<td>{_escape(counts.get('touches', '?'))}</td>"
             f"<td>{ocr_count}</td>"
             f"<td><span class='badge {badge_class}'>{_escape(reason)}</span></td>"
             "</tr>"
@@ -643,13 +689,13 @@ def _viewer_page(session: Session) -> str:
         "<label><input type='checkbox' data-kind='battery_stop' checked> battery stop</label>",
         "<span class='muted'><kbd>j</kbd>/<kbd>k</kbd> or <kbd>&darr;</kbd>/<kbd>&uarr;</kbd> step through frames</span>",
         "</div>",
-        f"<p class='muted'>{counts.get('frames', '?')} frames ({counts.get('state_frames', '?')} states, "
-        f"{counts.get('sample_frames', '?')} samples), {counts.get('touches', '?')} touches, "
+        f"<p class='muted'>{_escape(counts.get('frames', '?'))} frames ({_escape(counts.get('state_frames', '?'))} states, "
+        f"{_escape(counts.get('sample_frames', '?'))} samples), {_escape(counts.get('touches', '?'))} touches, "
         f"end: {_escape(manifest.get('end_reason', '?'))}. "
         f"<a href='/api/session/{quote(session.session_id)}'>JSON</a>, "
         f"<a href='/api/session/{quote(session.session_id)}/dataset'>dataset JSONL</a>, "
         f"<a href='/api/session/{quote(session.session_id)}/skill'>skill.md</a></p>",
-        f"<div id='timeline' data-payload='{_escape(payload)}'></div>",
+        f"<div id='timeline' data-payload=\"{_escape(payload)}\"></div>",
         "<script>",
         "const data = JSON.parse(document.getElementById('timeline').dataset.payload);",
         "const esc = s => String(s ?? '').replace(/[&<>\\\"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;'}[c]));",
@@ -691,7 +737,7 @@ def _viewer_page(session: Session) -> str:
         "  current = -1; step(1);",
         "}",
         "let frames = [], current = -1;",
-        "function collect() { frames = [...document.querySelectorAll('.record.frame')]; }",
+        "function collect() { frames = [...document.querySelectorAll('.record.state, .record.sample')]; }",
         "function step(delta) { collect(); if (!frames.length) return; current = Math.min(frames.length - 1, Math.max(0, current + delta)); frames[current].scrollIntoView({ block: 'center' }); }",
         "document.addEventListener('keydown', e => {",
         "  if (e.key === 'j' || e.key === 'ArrowDown') { e.preventDefault(); step(1); }",
@@ -904,13 +950,15 @@ class Dashboard(BaseHTTPRequestHandler):
             return
         payload = self._read_body(length)
         content_type = self.headers.get("Content-Type", "")
+        replace = self.headers.get("X-Replace", "") == "1" or "replace=1" in urlsplit(self.path).query
         if content_type.startswith("multipart/form-data"):
-            payload = self._multipart_file(payload, content_type)
-            if payload is None:
+            parsed = self._multipart_form(payload, content_type)
+            if parsed is None:
                 self._json(400, {"ok": False, "error": "no file part in the form"}, close=True)
                 return
+            payload, form_replace = parsed
+            replace = replace or form_replace
         digest = hashlib.sha256(payload).hexdigest()
-        replace = self.headers.get("X-Replace", "") == "1" or "replace=1" in urlsplit(self.path).query
         try:
             session_id, manifest = unpack_session_zip(self.root, payload, replace)
         except ValueError as error:
@@ -929,12 +977,18 @@ class Dashboard(BaseHTTPRequestHandler):
             remaining -= len(block)
         return b"".join(blocks)
 
-    def _multipart_file(self, body: bytes, content_type: str) -> bytes | None:
-        """The file part of a browser form upload, parsed without any imports."""
+    def _multipart_form(self, body: bytes, content_type: str) -> tuple[bytes, bool] | None:
+        """The file and the checkbox of a browser form upload.
+
+        The form has no query string and browsers set no headers, so the
+        replace decision has to come from its own field here.
+        """
         match = re.search(r'boundary="?([^";]+)"?', content_type)
         if not match:
             return None
         boundary = ("--" + match.group(1)).encode("utf-8")
+        file_payload: bytes | None = None
+        replace = False
         for section in body.split(boundary)[1:]:
             if section in (b"--\r\n", b"--", b"\r\n"):
                 continue
@@ -942,12 +996,18 @@ class Dashboard(BaseHTTPRequestHandler):
                 continue
             headers, _, content = section.partition(b"\r\n\r\n")
             header_text = headers.decode("utf-8", "replace")
-            if 'name="session"' not in header_text and "filename=" not in header_text:
-                continue
             if content.endswith(b"\r\n"):
                 content = content[:-2]
-            return content or None
-        return None
+            name_match = re.search(r'name="([^"]+)"', header_text)
+            name = name_match.group(1) if name_match else ""
+            if name == "session" or "filename=" in header_text:
+                if content:
+                    file_payload = content
+            elif name == "replace":
+                replace = content.strip() == b"1"
+        if file_payload is None:
+            return None
+        return file_payload, replace
 
 
 def make_server(directory: Path, host: str, port: int, token: str, max_bytes: int = DEFAULT_MAX_BYTES,

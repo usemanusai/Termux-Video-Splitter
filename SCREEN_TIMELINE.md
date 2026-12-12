@@ -76,7 +76,8 @@ Two exports turn a session into something an AI coding agent can consume
 without the video, the phone, or this dashboard:
 
 - `GET /api/session/<id>/dataset` — JSONL with one object per frame, return
-  and touch. Frame objects carry `ocr`: the text from
+  and touch. Frame objects carry `file` (the path inside the bundle) and `url` (a link
+  that works on the dashboard itself), and `ocr`: the text from
   `<session>/ocr/<frame id>.txt` when an agent has written it, so the OCR
   work is a plain drop-in folder with one text file per frame.
 - `GET /api/session/<id>/skill` — a SKILL.md-style procedure reconstructed

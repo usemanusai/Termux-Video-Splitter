@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import html as html_module
 import io
 import json
+import re
+import shutil
 import urllib.error
 import urllib.request
 import zipfile
@@ -71,6 +74,8 @@ def server(tmp_path_factory):
     instance = make_server(root, "127.0.0.1", 0, TOKEN, quiet=True)
     thread = __import__("threading").Thread(target=instance.serve_forever, daemon=True)
     thread.start()
+    _SERVER[0] = root
+    _SERVER[1] = f"http://127.0.0.1:{instance.server_address[1]}"
     yield root, f"http://127.0.0.1:{instance.server_address[1]}"
     instance.shutdown()
     instance.server_close()
@@ -249,6 +254,212 @@ def test_the_module_level_unpacker_matches_the_server(server, tmp_path):
     assert session_id == "20260104-120000-ffaa"
     assert manifest["session_id"] == session_id
     assert load_sessions(root)[0].session_id == session_id
+
+
+def _server_root() -> Path:
+    return _urls()[0]
+
+
+def _base_url() -> str:
+    return _urls()[1]
+
+
+def _urls() -> tuple[Path, str]:
+    return _SERVER[0], _SERVER[1]
+
+
+_SERVER: list = [None, None]  # filled by the server fixture
+
+
+def zip_of(source: Path) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for path in source.rglob("*"):
+            if path.is_file():
+                archive.write(path, path.relative_to(source))
+    return buffer.getvalue()
+
+
+def test_a_failed_replacement_keeps_the_original_session(server, tmp_path):
+    """A corrupt archive must not destroy the session it was meant to replace."""
+    root, base = server
+    source = record_session(tmp_path / "keep", "20260107-150000-bbbb")
+    good = zip_of(source)
+    request = urllib.request.Request(
+        base + "/upload", data=good, method="PUT",
+        headers={"Authorization": f"Bearer {TOKEN}"},
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        assert json.loads(response.read())["ok"], "the original session must exist first"
+    payload = bytearray(zip_of(source))
+    # Corrupt one stored frame so extraction fails on the CRC check.
+    names = zipfile.ZipFile(io.BytesIO(bytes(payload))).namelist()
+    frame_name = next(name for name in names if "frames/" in name and name.endswith(".jpg"))
+    with zipfile.ZipFile(io.BytesIO(bytes(payload))) as archive:
+        info = archive.getinfo(frame_name)
+        offset = info.header_offset + 30 + len(info.filename)
+    payload[offset + 5] ^= 0xFF
+
+    request = urllib.request.Request(
+        base + "/upload", data=bytes(payload), method="PUT",
+        headers={"Authorization": f"Bearer {TOKEN}", "X-Replace": "1"},
+    )
+    try:
+        urllib.request.urlopen(request, timeout=30)
+        raise AssertionError("the corrupt archive should have been refused")
+    except urllib.error.HTTPError as error:
+        assert error.code == 422
+
+    kept = find_session(root, "20260107-150000-bbbb")
+    assert kept is not None, "the original session survived the failed replacement"
+    assert (kept.directory / "manifest.json").is_file()
+    frames = sorted((kept.directory / "frames").glob("*.jpg"))
+    assert frames, "the original frames are untouched"
+    assert not list(root.glob(".20260107-150000-bbbb*")), "no staging or backup litter is left behind"
+
+
+def test_metadata_cannot_inject_html(server, tmp_path):
+    """A crafted manifest is data, never markup."""
+    root = _server_root()
+    source = record_session(root, "20260108-16000-cccc")
+    manifest_path = source / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["end_reason"] = "stopped' onmouseover='alert(1)"
+    manifest["counts"] = {**manifest["counts"], "touches": "<img src=x onerror=alert(2)>"}
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    status, page = get(_base_url() + "/session/20260108-16000-cccc")
+
+    assert status == 200
+    assert "' onmouseover=" not in page, "the apostrophe must be escaped inside attributes"
+    assert "<img src=x onerror" not in page, "counts must be escaped like any other field"
+    assert "&lt;img src=x onerror" in page
+    match = re.search(r'data-payload="([^"]*)"', page)
+    assert match, "the timeline payload attribute is still present"
+    payload = json.loads(html_module.unescape(match.group(1)))
+    assert payload["manifest"]["end_reason"].startswith("stopped")
+
+
+def test_ocr_reads_stay_inside_the_session(server, tmp_path):
+    """A crafted frame id cannot turn the OCR lookup into an arbitrary read."""
+    root, base = server
+    session_dir = root / "20260109-170000-dddd"
+    source = record_session(tmp_path / "ocrsrc", "20260109-170000-dddd")
+    shutil.copytree(source, session_dir)
+    (session_dir / "ocr").mkdir(exist_ok=True)  # the folder the lookup walks out of
+    timeline = session_dir / "timeline.jsonl"
+    lines = timeline.read_text(encoding="utf-8").splitlines()
+    poisoned = []
+    for line in lines:
+        event = json.loads(line)
+        if event.get("type") == "frame":
+            event["id"] = "../../queue"
+        poisoned.append(json.dumps(event))
+    timeline.write_text("\n".join(poisoned) + "\n", encoding="utf-8")
+    # The traversal from <session>/ocr/../../queue.txt lands here; it must
+    # not be read.
+    (root / "queue.txt").write_text("secret", encoding="utf-8")
+
+    status, body = get(base + "/api/session/20260109-170000-dddd/dataset")
+    frames = [json.loads(line) for line in body.splitlines() if json.loads(line)["type"] == "frame"]
+    assert status == 200 and frames
+    assert all(frame["ocr"] is None for frame in frames), "a non-frame id reads as no text"
+
+    status, document = get(base + "/api/session/20260109-170000-dddd/skill")
+    assert "secret" not in document
+    assert (root / "queue.txt").read_text(encoding="utf-8") == "secret", "the file was never read"
+
+
+def test_a_return_resolves_the_action_that_led_back(server, tmp_path):
+    """A touch that goes back to an earlier state is a transition to it."""
+    root, base = server
+    session_dir = root / "20260110-180000-eeee"
+    session_dir.mkdir(parents=True)
+    timeline = [
+        {"t_ms": 0, "type": "frame", "id": "f000001", "file": "frames/f000001.jpg", "class": "state",
+         "trigger": "initial", "change_pct": 100.0},
+        {"t_ms": 2000, "type": "touch", "gesture": "tap", "x": 0.5, "y": 0.5, "x_end": 0.5, "y_end": 0.5,
+         "duration_ms": 100, "effect": "screen_changed"},
+        {"t_ms": 4000, "type": "frame", "id": "f000002", "file": "frames/f000002.jpg", "class": "state",
+         "trigger": "settled", "change_pct": 3.0},
+        {"t_ms": 6000, "type": "touch", "gesture": "tap", "x": 0.2, "y": 0.2, "x_end": 0.2, "y_end": 0.2,
+         "duration_ms": 100, "effect": "screen_changed"},
+        {"t_ms": 8000, "type": "return", "same_as": "f000001", "away_ms": 4000},
+        {"t_ms": 9000, "type": "touch", "gesture": "tap", "x": 0.3, "y": 0.3, "x_end": 0.3, "y_end": 0.3,
+         "duration_ms": 100, "effect": "none"},
+        {"t_ms": 12000, "type": "frame", "id": "f000003", "file": "frames/f000003.jpg", "class": "state",
+         "trigger": "settled", "change_pct": 2.0},
+    ]
+    (session_dir / "timeline.jsonl").write_text(
+        "".join(json.dumps(record) + "\n" for record in timeline), encoding="utf-8"
+    )
+    (session_dir / "manifest.json").write_text(
+        json.dumps({"schema": 1, "session_id": "20260110-180000-eeee", "source": "live",
+                    "duration_ms": 12000, "complete": True, "end_reason": "stopped",
+                    "counts": {"frames": 3, "state_frames": 3, "sample_frames": 0, "touches": 3}}),
+        encoding="utf-8",
+    )
+
+    status, document = get(base + "/api/session/20260110-180000-eeee/skill")
+    assert status == 200
+    # f000002 -> f000001 through the return, and the no-effect touch after it
+    # is not stolen by the later state.
+    assert "On `f000002`, tap at (20 %, 20 %) -> `f000001`" in document
+    assert "On `f000001`, tap at (30 %, 30 %)" not in document
+
+
+def test_the_browser_replace_checkbox_is_honoured(server, tmp_path):
+    root, base = server
+    source = record_session(tmp_path / "again", "20260111-190000-ffff")
+    payload = zip_of(source)
+
+    def multipart(with_replace: bool) -> tuple[bytes, str]:
+        boundary = "replaceboundary6789"
+        parts = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="session"; filename="session.zip"\r\n'
+            "Content-Type: application/zip\r\n\r\n"
+        ).encode("utf-8") + payload
+        if with_replace:
+            parts += (
+                f"\r\n--{boundary}\r\n"
+                'Content-Disposition: form-data; name="replace"\r\n\r\n1'
+            ).encode("utf-8")
+        parts += f"\r\n--{boundary}--\r\n".encode("utf-8")
+        return parts, f"multipart/form-data; boundary={boundary}"
+
+    body, content_type = multipart(False)
+    request = urllib.request.Request(
+        base + "/upload", data=body, method="POST",
+        headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": content_type},
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        assert json.loads(response.read())["ok"]
+
+    body, content_type = multipart(True)
+    request = urllib.request.Request(
+        base + "/upload", data=body, method="POST",
+        headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": content_type},
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        assert json.loads(response.read())["ok"], "the checked box replaces the session"
+
+
+def test_keyboard_stepping_targets_the_rendered_frames(server):
+    viewer = _viewer_html(find_session(_server_root(), "20260101-090000-aabb"))
+    assert ".record.state, .record.sample" in viewer, "stepping must select the rendered classes"
+    assert ".record.frame" not in viewer, "the old, never-rendered class must be gone"
+
+
+def test_dataset_frame_urls_work_on_this_server(server):
+    root, base = server
+    status, body = get(base + "/api/session/20260101-090000-aabb/dataset")
+    frames = [json.loads(line) for line in body.splitlines() if json.loads(line)["type"] == "frame"]
+    assert frames and all(frame["url"].startswith("/file/") for frame in frames)
+    for frame in frames[:2]:
+        fetch_status, raw = get(base + frame["url"], raw=True)
+        assert fetch_status == 200
+        assert raw == (find_session(root, "20260101-090000-aabb").directory / frame["file"]).read_bytes()
 
 
 def test_a_browser_style_multipart_upload_lands(server, tmp_path):
