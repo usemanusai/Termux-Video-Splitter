@@ -334,13 +334,6 @@ def test_a_transient_send_failure_keeps_the_waiting_set(tmp_path):
     store.mark_retry(artifact_id, "mail", second[1].error, second[1].retry_after_s,
                      pending_state=json.dumps(second[1].state))
 
-    # Even a retry result without state must not clear the durable set: the
-    # queue keeps what it had until a sink says otherwise.
-    store.mark_retry(artifact_id, "mail", "sending failed: connection dropped", 60)
-    assert store.pending("mail", 10, 10**13)[0].pending_state == json.dumps(
-        {"refused_recipients": ["other@example.com"]}
-    ), "an empty verdict preserves the previous waiting set"
-
     # A restart must still wait for other@example.com only.
     restarted = EmailSink({
         "name": "mail", "type": "email", "smtp_host": "127.0.0.1", "security": "none",
@@ -349,6 +342,15 @@ def test_a_transient_send_failure_keeps_the_waiting_set(tmp_path):
     restarted._seed_pending(store.pending("mail", 10, 10**13))
     assert restarted._pending[artifact_id] == frozenset({"other@example.com"}), (
         "the transient failure must not widen the retry back to everyone"
+    )
+
+    # A retry result without a verdict clears the stored set: the sink says
+    # nothing is waiting, and a stale set (a recipient removed and later
+    # re-added) must never narrow a later attempt. The sink itself carries
+    # the set on every retry that means one.
+    store.mark_retry(artifact_id, "mail", "sending failed: connection dropped", 60)
+    assert store.pending("mail", 10, 10**13)[0].pending_state == "", (
+        "an empty verdict clears the waiting set so it cannot go stale"
     )
     store.close()
 

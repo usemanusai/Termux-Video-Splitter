@@ -286,20 +286,22 @@ class Store:
             attempts = (int(row["attempts"]) if row else 0) + 1
             delay = retry_after_s if retry_after_s is not None else retry_delay_s(attempts)
             self._db.execute(
-                "UPDATE deliveries SET attempts=?, next_attempt_ms=?, last_error=?,"
-                " pending_state=CASE WHEN ?='' THEN pending_state ELSE ? END, updated_ms=?"
+                "UPDATE deliveries SET attempts=?, next_attempt_ms=?, last_error=?, pending_state=?, updated_ms=?"
                 " WHERE artifact_id=? AND sink=?",
                 (
-                    attempts, stamp + int(delay * 1000), error[:500], pending_state,
-                    pending_state, stamp, artifact_id, sink,
+                    attempts, stamp + int(delay * 1000), error[:500], pending_state, stamp,
+                    artifact_id, sink,
                 ),
             )
 
     def mark_failed(self, artifact_id: int, sink: str, error: str) -> None:
         with self._lock:
+            # A permanent verdict ends the waiting set: if this delivery is
+            # ever re-queued by hand, it starts from the full recipient list
+            # instead of a refusal that may be stale by then.
             self._db.execute(
-                "UPDATE deliveries SET state='failed', attempts=attempts+1, last_error=?, updated_ms=?"
-                " WHERE artifact_id=? AND sink=?",
+                "UPDATE deliveries SET state='failed', attempts=attempts+1, last_error=?,"
+                " pending_state='', updated_ms=? WHERE artifact_id=? AND sink=?",
                 (error[:500], now_ms(), artifact_id, sink),
             )
 
