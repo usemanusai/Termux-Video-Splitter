@@ -451,6 +451,82 @@ def test_keyboard_stepping_targets_the_rendered_frames(server):
     assert ".record.frame" not in viewer, "the old, never-rendered class must be gone"
 
 
+def test_corrupt_deflate_and_truncated_archives_are_client_errors(server, tmp_path):
+    """A broken stream is a 422 with a reason, never a dropped connection."""
+    root, base = server
+    source = record_session(tmp_path / "deflate", "20260112-200000-gggg")
+
+    # A deflate entry whose compressed bytes are garbage.
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for path in source.rglob("*"):
+            if path.is_file():
+                archive.write(path, path.relative_to(source))
+    raw = bytearray(buffer.getvalue())
+    names = zipfile.ZipFile(io.BytesIO(bytes(raw))).namelist()
+    frame_name = next(name for name in names if "frames/" in name and name.endswith(".jpg"))
+    with zipfile.ZipFile(io.BytesIO(bytes(raw))) as archive:
+        info = archive.getinfo(frame_name)
+        offset = info.header_offset + 30 + len(info.filename) + len(info.extra)
+    raw[offset + 2] ^= 0xFF
+
+    request = urllib.request.Request(
+        base + "/upload", data=bytes(raw), method="PUT",
+        headers={"Authorization": f"Bearer {TOKEN}"},
+    )
+    try:
+        urllib.request.urlopen(request, timeout=30)
+        raise AssertionError("a corrupt deflate stream must be refused")
+    except urllib.error.HTTPError as error:
+        assert error.code == 422
+        assert "corrupt entry" in error.read().decode("utf-8")
+
+    # An archive that ends in the middle of an entry.
+    truncated = zip_of(source)[:-200]
+    request = urllib.request.Request(
+        base + "/upload", data=truncated, method="PUT",
+        headers={"Authorization": f"Bearer {TOKEN}", "X-Replace": "1"},
+    )
+    try:
+        urllib.request.urlopen(request, timeout=30)
+        raise AssertionError("a truncated archive must be refused")
+    except urllib.error.HTTPError as error:
+        assert error.code == 422
+    assert find_session(root, "20260112-200000-gggg") is None, "nothing half-arrived was kept"
+
+
+def test_the_viewer_coerces_every_bundle_number(server, tmp_path):
+    """Numbers from the bundle reach the page only through numeric coercion."""
+    root, base = server
+    session_dir = root / "20260113-210000-hhhh"
+    source = record_session(tmp_path / "xss", "20260113-210000-hhhh")
+    shutil.copytree(source, session_dir)
+    timeline = session_dir / "timeline.jsonl"
+    poison = '<img src=x onerror=alert(1)>'
+    lines = []
+    for line in timeline.read_text(encoding="utf-8").splitlines():
+        event = json.loads(line)
+        if event.get("type") == "touch":
+            event["duration_ms"] = poison
+            event["x"] = poison
+        if event.get("type") == "frame":
+            event["t_ms"] = poison
+        lines.append(json.dumps(event))
+    timeline.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    status, page = get(base + "/session/20260113-210000-hhhh")
+
+    assert status == 200
+    script = page[page.index("<script>") : page.index("</script>")]
+    for field in ("duration_ms", "frames_not_stored", "frames_removed", "percent", "t_ms", "x", "y"):
+        assert f"+ r.{field}" not in script, f"{field} must go through num()"
+        assert f"num(r.{field})" in script
+    assert "num = v =>" in script
+    # The poisoned values are still delivered as data (they render as 0), but
+    # never as markup: the payload attribute is escaped server-side.
+    assert "&lt;img src=x" in page and "<img src=x onerror" not in page
+
+
 def test_dataset_frame_urls_work_on_this_server(server):
     root, base = server
     status, body = get(base + "/api/session/20260101-090000-aabb/dataset")

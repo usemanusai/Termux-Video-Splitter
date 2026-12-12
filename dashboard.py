@@ -39,6 +39,7 @@ import shutil
 import ssl
 import sys
 import threading
+import zlib
 import zipfile
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -489,9 +490,10 @@ def unpack_session_zip(root: Path, payload: bytes, replace: bool = False) -> tup
             try:
                 with archive.open(name) as source, open(destination, "wb") as handle:
                     shutil.copyfileobj(source, handle)
-            except zipfile.BadZipFile as error:
-                # A corrupt entry (bad CRC, truncated stream) is a client
-                # error, and it must be reported, not crash the request.
+            except (zipfile.BadZipFile, zlib.error, EOFError) as error:
+                # A corrupt entry - a bad CRC, a broken deflate stream or a
+                # truncated one - is a client error, and it must be reported,
+                # not crash the request.
                 raise ValueError(f"corrupt entry {name!r} in the archive: {error}") from None
         if not (staging / "manifest.json").is_file():
             raise ValueError("the unpacked session has no manifest.json")
@@ -699,7 +701,8 @@ def _viewer_page(session: Session) -> str:
         "<script>",
         "const data = JSON.parse(document.getElementById('timeline').dataset.payload);",
         "const esc = s => String(s ?? '').replace(/[&<>\\\"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;'}[c]));",
-        "const fmt = ms => { const s = Math.floor(ms / 1000); return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0') + '.' + String(ms % 1000).padStart(3, '0'); };",
+        "const num = v => { const n = Number(v); return Number.isFinite(n) ? n : 0; };",
+        "const fmt = ms => { const s = Math.floor(num(ms) / 1000); return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0') + '.' + String(num(ms) % 1000).padStart(3, '0'); };",
         "const frameUrl = r => '/file/' + encodeURIComponent(data.session) + '/' + r.file.split('/').map(encodeURIComponent).join('/');",
         "function render() {",
         "  const enabled = new Map();",
@@ -711,24 +714,24 @@ def _viewer_page(session: Session) -> str:
         "  for (const r of data.timeline) {",
         "    const cls = r.type === 'frame' ? r.class : r.type;",
         "    if (enabled.get(r.type === 'frame' ? r.type + ':' + r.class : r.type) === false) continue;",
-        "    const div = document.createElement('div'); div.className = 'record ' + cls; div.dataset.t = r.t_ms;",
+        "    const div = document.createElement('div'); div.className = 'record ' + esc(cls); div.dataset.t = num(r.t_ms);",
         "    let html = '<span class=\"muted\">' + fmt(r.t_ms) + '</span> ';",
         "    if (r.type === 'frame') {",
-        "      html += '<strong>' + esc(r.class) + '</strong> <code>' + esc(r.id) + '</code> ' + esc((r.change_pct ?? 0).toFixed ? r.change_pct.toFixed(2) + '% changed' : '');",
+        "      html += '<strong>' + esc(r.class) + '</strong> <code>' + esc(r.id) + '</code> ' + (r.change_pct == null ? '' : num(r.change_pct).toFixed(2) + '% changed');",
         "      html += '<img loading=\"lazy\" src=\"' + frameUrl(r) + '\" alt=\"' + esc(r.id) + '\">';",
         "      if (r.dwell_ms != null) html += '<span class=\"muted\">stayed ' + fmt(r.dwell_ms) + '</span>';",
         "    } else if (r.type === 'touch') {",
-        "      html += '<strong>' + esc(r.gesture) + '</strong> at (' + Math.round(r.x * 100) + '%, ' + Math.round(r.y * 100) + '%), ' + r.duration_ms + ' ms, ' + esc(r.effect);",
+        "      html += '<strong>' + esc(r.gesture) + '</strong> at (' + Math.round(num(r.x) * 100) + '%, ' + Math.round(num(r.y) * 100) + '%), ' + num(r.duration_ms) + ' ms, ' + esc(r.effect);",
         "    } else if (r.type === 'return') {",
         "      html += '<strong>return</strong> to <code>' + esc(r.same_as) + '</code> after ' + fmt(r.away_ms);",
         "    } else if (r.type === 'capture_gap') {",
         "      html += '<strong>capture gap</strong> ' + fmt(r.duration_ms) + (r.reason ? ' — ' + esc(r.reason) : '');",
         "    } else if (r.type === 'storage_pause') {",
-        "      html += '<strong>storage pause</strong> ' + fmt(r.duration_ms) + ', ' + r.frames_not_stored + ' frames not stored';",
+        "      html += '<strong>storage pause</strong> ' + fmt(r.duration_ms) + ', ' + num(r.frames_not_stored) + ' frames not stored';",
         "    } else if (r.type === 'transient_removed') {",
-        "      html += '<strong>removed transient</strong> (' + esc(r.kind) + '), ' + r.frames_removed + ' frame(s) gone';",
+        "      html += '<strong>removed transient</strong> (' + esc(r.kind) + '), ' + num(r.frames_removed) + ' frame(s) gone';",
         "    } else if (r.type === 'battery_stop') {",
-        "      html += '<strong>battery stop</strong>' + (r.percent != null ? ' at ' + r.percent + '%' : '');",
+        "      html += '<strong>battery stop</strong>' + (r.percent != null ? ' at ' + num(r.percent) + '%' : '');",
         "    } else if (r.type === 'activity') {",
         "      html += '<strong>activity</strong> ' + fmt(r.duration_ms) + ' without new content';",
         "    } else { html += '<strong>' + esc(r.type) + '</strong>'; }",
