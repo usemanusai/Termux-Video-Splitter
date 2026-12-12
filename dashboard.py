@@ -33,6 +33,7 @@ import hashlib
 import hmac
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -59,11 +60,14 @@ def as_number(value: object, default: float = 0.0) -> float:
     """The number a bundle field claims to be, or the default.
 
     Unlike :func:`as_int` this keeps fractions: coordinates and change
-    percentages are floats in real bundles.
+    percentages are floats in real bundles. JSON also admits values that
+    parse to infinity or NaN (``1e309``); those are not numbers a bundle can
+    mean, so they read as the default instead of blowing up later.
     """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return default
-    return float(value)
+    number = float(value)
+    return number if math.isfinite(number) else default
 
 
 def as_int(value: object, default: int = 0) -> int:
@@ -75,7 +79,8 @@ def as_int(value: object, default: int = 0) -> int:
     """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return default
-    return int(value)
+    number = float(value)
+    return int(number) if math.isfinite(number) else default
 
 
 def as_dict(value: object) -> dict:
@@ -1177,6 +1182,17 @@ def clean_upload_litter(root: Path, max_age_s: float = 3600.0) -> int:
         if not entry.is_dir() or not (name.startswith(".") and (name.endswith(".uploading") or name.endswith(".previous"))):
             continue
         try:
+            if name.endswith(".previous"):
+                # The backup is the displaced original of a replacement. If
+                # the replacement was never committed, the backup is the only
+                # intact copy, so it comes back instead of being swept away -
+                # a rename does not refresh the folder's mtime, so age alone
+                # would erase a recoverable session here.
+                target = root / name[1 : -len(".previous")]
+                if not target.exists():
+                    os.replace(entry, target)
+                    removed += 1
+                    continue
             if entry.stat().st_mtime > cutoff:
                 continue
             shutil.rmtree(entry)

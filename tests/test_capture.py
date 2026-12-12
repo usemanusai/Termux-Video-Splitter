@@ -213,6 +213,57 @@ def test_probe_video_interpolates_unreadable_timestamps(monkeypatch):
     assert timeline == [0, 50, 100], "the frame without a pts sits between its neighbours"
 
 
+def test_probe_video_interpolates_in_seconds_not_milliseconds(monkeypatch):
+    """Trailing and leading unreadable stamps must interpolate in ffprobe's unit."""
+    from screen_timeline import capture as capture_module
+
+    facts = {"width": "64", "height": "64", "avg_frame_rate": "30/1", "duration": "0.2"}
+
+    def fake_run(*_args, **_kwargs):
+        import subprocess
+        return subprocess.CompletedProcess([], 0, "\n".join(f"{k}={v}" for k, v in facts.items()), "")
+
+    monkeypatch.setattr(capture_module.subprocess, "run", fake_run)
+
+    class FakeStdout:
+        def __init__(self):
+            # The first and last frames have no readable pts: both fallbacks run.
+            self.lines = ["N/A,N/A,K", "0.000,0.000,K", "0.100,0.100,K", "N/A,N/A,K"]
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            if not self.lines:
+                raise StopIteration
+            return self.lines.pop(0)
+
+    class FakeProcess:
+        stdout = FakeStdout()
+
+        def wait(self, timeout=None):
+            return 0
+
+        def poll(self):
+            return 0
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(capture_module.subprocess, "Popen", lambda *a, **k: FakeProcess())
+    monkeypatch.setattr(capture_module, "_terminate", lambda *a, **k: None)
+
+    info, timeline = capture_module.probe_video("whatever.mp4")
+
+    # One frame step is 33 ms, not 33 seconds: the filled values sit one step
+    # outside the readable range instead of hours away.
+    assert timeline == [-33, 0, 100, 133]
+    assert info.duration_ms == 166
+
+
 def test_probe_video_gives_up_on_a_hung_index(monkeypatch):
     """ffprobe hanging on the frame index must not hang the import for ever."""
     import time as time_module

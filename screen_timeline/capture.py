@@ -553,6 +553,10 @@ def probe_video(path: str) -> tuple[VideoInfo, list[int]]:
         raise CaptureError("the video stream has no readable frames")
     known = sorted(stamp for stamp in stamps if stamp is not None)
     origin = known[0]
+    # Everything here works in seconds: ffprobe reports presentation
+    # timestamps in seconds, and the fallbacks below interpolate in the same
+    # unit. The conversion to milliseconds happens once, at the end.
+    step_s = 1.0 / rate
     step_ms = 1000.0 / rate
     # Frames with an unreadable timestamp are interpolated between their
     # neighbours in stream order, so the timeline keeps its shape instead of
@@ -570,12 +574,12 @@ def probe_video(path: str) -> tuple[VideoInfo, list[int]]:
             gap = (stamp - previous) / (pending + 1)
             resolved.extend(previous + gap * index for index in range(1, pending + 1))
         elif pending:
-            resolved.extend(stamp - step_ms * index for index in range(pending, 0, -1))
+            resolved.extend(stamp - step_s * index for index in range(pending, 0, -1))
         pending = 0
         previous = stamp
         resolved.append(stamp)
     if pending:
-        resolved.extend(known[-1] + step_ms * index for index in range(1, pending + 1))
+        resolved.extend(known[-1] + step_s * index for index in range(1, pending + 1))
     resolved.sort()
     timeline = [int(round((stamp - origin) * 1000)) for stamp in resolved]
     duration_ms = timeline[-1] + int(round(step_ms))

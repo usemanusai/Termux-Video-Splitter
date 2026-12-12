@@ -16,7 +16,7 @@ from pathlib import Path
 
 from .h264 import now_ms
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
     attempts        INTEGER NOT NULL DEFAULT 0,
     next_attempt_ms INTEGER NOT NULL DEFAULT 0,
     last_error      TEXT NOT NULL DEFAULT '',
+    pending_state   TEXT NOT NULL DEFAULT '',
     queued_ms       INTEGER NOT NULL,
     updated_ms      INTEGER NOT NULL,
     PRIMARY KEY (artifact_id, sink)
@@ -83,10 +84,13 @@ class Artifact:
     captured_ms: int
     caption: str
     queued_ms: int = 0
-    # The last delivery error this item produced at this destination. The
-    # email sink reads it to remember which recipients refused an item, so a
-    # restart cannot turn a partial refusal into a duplicate mailing.
+    # The last delivery error this item produced at this destination.
     last_error: str = ""
+    # Structured delivery state this sink recorded with its last retry, as
+    # JSON. The email sink keeps the full set of refused recipients here,
+    # because reconstructing it from the error text could read a diagnostic
+    # that the queue truncates.
+    pending_state: str = ""
 
     @property
     def path(self) -> Path:
@@ -112,6 +116,11 @@ class Store:
             row = self._db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
             if row is None:
                 self._db.execute("INSERT INTO meta (key, value) VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
+            elif int(row["value"]) == 1 and SCHEMA_VERSION == 2:
+                # Version 2 added the structured pending-recipient state for
+                # the email sink; the diagnostic text alone could be truncated.
+                self._db.execute("ALTER TABLE deliveries ADD COLUMN pending_state TEXT NOT NULL DEFAULT ''")
+                self._db.execute("UPDATE meta SET value=? WHERE key='schema_version'", (str(SCHEMA_VERSION),))
             elif int(row["value"]) != SCHEMA_VERSION:
                 raise RuntimeError(
                     f"queue database {path} has schema {row['value']}, this build needs {SCHEMA_VERSION}"
@@ -241,7 +250,7 @@ class Store:
         with self._lock:
             rows = self._db.execute(
                 "SELECT a.id, a.session_id, s.dir, a.kind, a.rel_path, a.bytes, a.sha256, a.captured_ms,"
-                " a.caption, d.queued_ms, d.last_error FROM deliveries d"
+                " a.caption, d.queued_ms, d.last_error, d.pending_state FROM deliveries d"
                 " JOIN artifacts a ON a.id=d.artifact_id JOIN sessions s ON s.id=a.session_id"
                 " WHERE d.sink=? AND d.state='pending' AND d.next_attempt_ms<=? AND a.state='ready'"
                 " ORDER BY a.captured_ms, a.id LIMIT ?",
@@ -252,7 +261,7 @@ class Store:
                 id=int(r["id"]), session_id=r["session_id"], session_dir=r["dir"], kind=r["kind"],
                 rel_path=r["rel_path"], bytes=int(r["bytes"]), sha256=r["sha256"],
                 captured_ms=int(r["captured_ms"]), caption=r["caption"], queued_ms=int(r["queued_ms"]),
-                last_error=r["last_error"],
+                last_error=r["last_error"], pending_state=r["pending_state"],
             )
             for r in rows
         ]
@@ -265,7 +274,10 @@ class Store:
                 (now_ms(), artifact_id, sink),
             )
 
-    def mark_retry(self, artifact_id: int, sink: str, error: str, retry_after_s: float | None = None) -> None:
+    def mark_retry(
+        self, artifact_id: int, sink: str, error: str, retry_after_s: float | None = None,
+        pending_state: str = "",
+    ) -> None:
         stamp = now_ms()
         with self._lock:
             row = self._db.execute(
@@ -274,9 +286,12 @@ class Store:
             attempts = (int(row["attempts"]) if row else 0) + 1
             delay = retry_after_s if retry_after_s is not None else retry_delay_s(attempts)
             self._db.execute(
-                "UPDATE deliveries SET attempts=?, next_attempt_ms=?, last_error=?, updated_ms=?"
+                "UPDATE deliveries SET attempts=?, next_attempt_ms=?, last_error=?, pending_state=?, updated_ms=?"
                 " WHERE artifact_id=? AND sink=?",
-                (attempts, stamp + int(delay * 1000), error[:500], stamp, artifact_id, sink),
+                (
+                    attempts, stamp + int(delay * 1000), error[:500], pending_state[:16384], stamp,
+                    artifact_id, sink,
+                ),
             )
 
     def mark_failed(self, artifact_id: int, sink: str, error: str) -> None:

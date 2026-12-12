@@ -74,6 +74,10 @@ class Result:
     error: str = ""
     permanent: bool = False
     retry_after_s: float | None = None
+    # Structured delivery state to keep with the queued item across restarts.
+    # The email sink stores the full set of refused recipients here, because
+    # the queue truncates the diagnostic text the set was parsed from before.
+    state: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -483,6 +487,7 @@ class HttpSink(Sink):
             [base.path.rstrip("/"), urllib.parse.quote(item.session_id, safe="")]
             + [urllib.parse.quote(part, safe="") for part in item.rel_path.split("/")]
         )
+        query = base.query
         headers = self._headers()
         headers.update(
             {
@@ -501,7 +506,8 @@ class HttpSink(Sink):
             connection = _http_connection(base, float(self.options["timeout_s"]), bool(self.options["verify_tls"]))
             try:
                 with open(item.path, "rb") as body:
-                    connection.request(self.options["method"], path, body=body, headers=headers)
+                    target = path + (f"?{query}" if query else "")
+                    connection.request(self.options["method"], target, body=body, headers=headers)
                     response = connection.getresponse()
                     detail = response.read(400).decode("utf-8", "replace").strip()
             except (OSError, http.client.HTTPException) as error:
@@ -510,11 +516,16 @@ class HttpSink(Sink):
                 connection.close()
             if response.status in (301, 302, 307, 308) and attempt == 0:
                 location = response.getheader("Location", "")
-                target = urllib.parse.urljoin(self.options["url"], location)
+                current = urllib.parse.urlunsplit((base.scheme, base.netloc, path, query, ""))
+                target = urllib.parse.urljoin(current, location)
                 parts = urllib.parse.urlsplit(target)
-                if parts.scheme in ("http", "https") and parts.hostname:
-                    base, path = parts, parts.path or "/"
+                # The next request reuses the headers, bearer token included,
+                # so it may only go to the destination the user configured.
+                if _redirect_allowed(base, parts):
+                    base, path, query = parts, parts.path or "/", parts.query
                     continue
+                detail = f"redirected to {location or 'an unspecified address'}; not followed"
+                break
             break
         status = response.status
         if 200 <= status < 300:
@@ -553,6 +564,28 @@ class HttpSink(Sink):
         if response.status >= 500:
             raise SinkError(f"the server answered HTTP {response.status}")
         return f"{base.hostname} answered HTTP {response.status}"
+
+
+def _redirect_allowed(base: urllib.parse.SplitResult, target: urllib.parse.SplitResult) -> bool:
+    """May an authenticated upload follow this redirect?
+
+    The next request reuses the headers, bearer token included, so a redirect
+    may only stay within the destination the user configured: the same host,
+    never down from HTTPS to plain HTTP. An upgrade to HTTPS on the same host
+    is allowed on any port (the token is encrypted on the way), and a
+    redirect within the same scheme must also keep the effective port.
+    Anything else would hand the credentials and the recording to another
+    party.
+    """
+    if target.scheme not in ("http", "https") or not target.hostname:
+        return False
+    if base.scheme == "https" and target.scheme == "http":
+        return False  # a downgrade would send the token in the clear
+    if target.scheme != base.scheme:
+        return target.hostname == base.hostname  # an upgrade: TLS protects it
+    default = 443 if target.scheme == "https" else 80
+    same_port = (target.port or default) == (base.port or default)
+    return target.hostname == base.hostname and same_port
 
 
 def _multipart(fields: dict[str, str], files: dict[str, tuple[str, bytes, str]]) -> tuple[bytes, str]:
@@ -858,11 +891,29 @@ class EmailSink(Sink):
         )
 
     def _seed_pending(self, items: list[Artifact]) -> None:
-        """Restore the waiting sets of items this sink has not seen since a restart."""
+        """Restore the waiting sets of items this sink has not seen since a restart.
+
+        The structured state written with the last retry is the source of
+        truth: it holds the complete refused set, where the diagnostic text
+        the queue keeps may be truncated. The parse of that text stays as a
+        fallback for items queued by older builds.
+        """
         for item in items:
             if item.id in self._pending:
                 continue
-            refused = self._refused_from_error(item)
+            refused: frozenset[str] = frozenset()
+            if item.pending_state:
+                try:
+                    data = json.loads(item.pending_state)
+                except ValueError:
+                    data = None
+                if isinstance(data, dict) and isinstance(data.get("refused_recipients"), list):
+                    refused = frozenset(
+                        address for address in data["refused_recipients"]
+                        if isinstance(address, str) and _EMAIL.match(address)
+                    )
+            if not refused:
+                refused = self._refused_from_error(item)
             if refused and set(refused) <= set(self.recipients):
                 self._pending[item.id] = refused
 
@@ -1013,13 +1064,15 @@ class EmailSink(Sink):
             detail = f"mail server refused {', '.join(sorted(refused))}; not delivered to everyone"
             retry = any(code // 100 == 4 for code, _ in refused.values())
             waiting = frozenset(refused)
+            carried = {"refused_recipients": sorted(waiting)} if retry else None
             for item in group:
                 if retry:
                     self._pending[item.id] = waiting
                 else:
                     self._pending.pop(item.id, None)
                 results[item.id] = Result(
-                    False, detail, permanent=not retry, retry_after_s=600 if retry else None
+                    False, detail, permanent=not retry, retry_after_s=600 if retry else None,
+                    state=carried,
                 )
             return results
         for item in group:
