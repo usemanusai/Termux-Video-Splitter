@@ -203,6 +203,10 @@ class SessionWriter:
                 kept = verdict.drop_ids + verdict.kept_ids
             self.stats.transients += 1
             self.stats.frames_removed += len(removed)
+            if removed:
+                # The frames that were just deleted no longer represent the
+                # disk; the state the screen returned to does.
+                self.detector.note_dropped(self.tracker.anchor_small(verdict.same_as))
             self.journal.write(
                 "transient", ts, kind=verdict.kind, start=verdict.start_ms, same_as=verdict.same_as,
                 box=verdict.box, dropped=removed, kept=kept,

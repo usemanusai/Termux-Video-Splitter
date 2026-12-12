@@ -431,16 +431,18 @@ def test_email_sink_batches_attachments_within_the_size_limit(tmp_path, smtp_ser
 
 @pytest.fixture()
 def refusing_smtp_server():
-    """A mail server that accepts one recipient and permanently refuses another."""
+    """A mail server that refuses one recipient, permanently or temporarily."""
     controller_module = pytest.importorskip("aiosmtpd.controller")
 
     class Refuse:
         def __init__(self):
             self.messages = []
+            self.code = "550 5.1.1 no such user"
+            self.refusing = True
 
         async def handle_RCPT(self, server, session, envelope, address, rcpt_options):
-            if address == "bad@example.com":
-                return "550 5.1.1 no such user"
+            if address == "bad@example.com" and self.refusing:
+                return self.code
             envelope.rcpt_tos.append(address)
             return "250 OK"
 
@@ -473,6 +475,30 @@ def test_email_sink_does_not_call_a_partial_refusal_delivered(tmp_path, refusing
         assert not result.ok, "a refused recipient means the files did not reach everyone"
         assert "bad@example.com" in result.error
     assert handler.messages and handler.messages[0][1] == ["me@example.com"]
+
+
+def test_email_sink_retries_only_the_recipients_that_refused(tmp_path, refusing_smtp_server):
+    """A temporary refusal must not re-mail the recipients that already have the files."""
+    port, handler = refusing_smtp_server
+    handler.code = "452 4.2.2 mailbox full"
+    items = make_items(tmp_path, 1)
+    sink = EmailSink({
+        "name": "mail", "type": "email", "smtp_host": "127.0.0.1", "smtp_port": port, "security": "none",
+        "sender": "phone@example.com", "recipients": ["me@example.com", "bad@example.com"], "max_batch_mb": 1,
+    })
+    first = sink.send(items)
+    assert not first[1].ok and not first[1].permanent
+    assert handler.messages[0][1] == ["me@example.com"]
+
+    handler.refusing = False
+    handler.messages.clear()
+    retried = sink.send(items)
+    assert retried[1].ok
+    assert handler.messages[0][1] == ["bad@example.com"], "only the refused recipient is retried"
+
+    handler.messages.clear()
+    sink.send(make_items(tmp_path, 1, session="20260102-000000-abcd"))
+    assert handler.messages[-1][1] == ["me@example.com", "bad@example.com"], "the full list is used again"
 
 
 def test_email_sink_unreachable_server_is_unavailable(tmp_path):

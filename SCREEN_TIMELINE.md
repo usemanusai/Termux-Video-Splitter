@@ -58,6 +58,38 @@ To receive uploads on a laptop or server, only `receiver.py` is needed there:
 python3 receiver.py --dir ~/ScreenTimeline --port 8765 --token-file token.txt
 ```
 
+## Reaching the phone
+
+Android only gives the screen to the shell or root user, so from Termux that means ADB to the phone itself
+(wireless debugging) or `su` on a rooted phone. Wireless debugging is the fragile part: the port changes on
+every reconnect, mDNS discovery is unreliable on several Android versions, and a phone can be reachable over
+USB, over a fixed port, over the port it used last time, or not at all.
+
+So the recorder searches instead of assuming. In order, it tries:
+
+1. the serial in the settings,
+2. this phone's own serial, when Android exposes it to apps,
+3. any `localhost` connection that is already up,
+4. the serial that worked the last time (remembered between runs),
+5. every address wireless debugging announces over mDNS,
+6. the fixed `localhost:5555` fallback,
+7. any other connected device, then anything listed as offline or unauthorised.
+
+Each address is verified by running a real command on it, so an entry that merely appears in `adb devices`
+is not trusted. Every path that fails is reported, with the reason, instead of a single opaque error. The
+search also restarts the adb daemon when it is wedged (including a `kill-server` when that does not help).
+
+The capture command is then verified the same way. Flags have come and gone between Android versions and OEM
+builds, and `screenrecord` rejects an option it does not know rather than ignoring it, so four spellings are
+tried from the richest to the leanest (bit rate and size, then no size, then no bit rate). The first one that
+runs is kept. If ADB cannot reach the phone at all, root capture is tried next, and then any command you
+configured yourself.
+
+Reconnection is self-healing: every failed capture segment runs the whole search again, so a new wireless
+debugging port, a restarted daemon or an Android update that dropped a flag resolves itself. When the search
+lands on a different serial or falls back to root, the running session and the touch reader follow it, and
+the working serial is remembered for the next start. Nothing has to be configured twice.
+
 ## The bundle
 
 Each session folder is complete on its own and never mentions the recording it came from:
@@ -76,8 +108,9 @@ describes the session without needing this file, the code, or the original video
 ## Requirements
 
 - Termux with `ffmpeg`, `python`, `opencv-python` and `android-tools` (the menu installs these).
-- Screen capture needs either wireless ADB connected to the phone itself (`screen_timeline setup-adb`) or a
-  rooted phone (`su`), because Android only gives screen access to the shell or root user.
+- Screen capture needs either wireless ADB connected to the phone itself (menu: **Connect ADB to this phone**,
+  or `screen_timeline setup-adb`) or a rooted phone (`su`), because Android only gives screen access to the
+  shell or root user. Discovery and capture then work without further input, see **Reaching the phone**.
 - Touch logging reads the kernel input stream, so it also needs one of those two.
 
 ## Tests
@@ -87,5 +120,6 @@ python -m pytest tests
 ```
 
 The suite covers change detection and noise classification, the capture stream, all destinations, the
-delivery queue, the bundle, configuration, the recorder's watchdog, and a full live recording driven through
-the real daemon with a scripted H.264 stream standing in for the phone.
+delivery queue, the bundle, configuration, the recorder's watchdog, ADB discovery against a scripted adb
+client, and a full live recording driven through the real daemon with a scripted H.264 stream standing in for
+the phone.

@@ -6,6 +6,7 @@ import time
 
 import pytest
 
+import fake_adb
 from screen_timeline import recorder as recorder_module
 from screen_timeline.config import Config
 from screen_timeline.daemon import read_status
@@ -89,33 +90,104 @@ def test_stall_limit_leaves_room_for_a_slow_phone():
     assert STALL_LIMIT_S >= 10.0
 
 
-def test_reconnect_switches_capture_to_the_new_wireless_port(stopped_recorder, monkeypatch):
-    """Wireless debugging hands out a new port, so the capture must follow it."""
-    recorder = stopped_recorder()
-    recorder.config.capture.method = "adb"
-    recorder.config.capture.adb_serial = "192.168.1.5:5555"
-    shell = recorder_module.DeviceShell("adb", "192.168.1.5:5555")
-    recorder.shell = shell
-    monkeypatch.setattr(recorder_module, "resolve_serial", lambda configured: "192.168.1.5:43211")
+@pytest.fixture()
+def fake_device(home, monkeypatch, tmp_path):
+    """A fake adb whose device answers, so capture planning can be exercised."""
 
+    def build(**props: object) -> "fake_adb.World":
+        world = fake_adb.world(tmp_path / "fake")
+        fake_adb.install(world.folder)
+        for key, value in world.env().items():
+            monkeypatch.setenv(key, value)
+        world.ready("192.168.1.5:40000")
+        world.props(**{"ro.build.version.sdk": 33, "ro.product.model": "Pixel", **props})
+        return world
+
+    return build
+
+
+def test_capture_plan_is_taken_from_the_device_and_its_flags(fake_device, monkeypatch):
+    fake_device()
+    recorder = Recorder(Config())
+    recorder.config.capture.method = "adb"
+    recorder.config.capture.size = "1080x2400"
+
+    plan = recorder._search_capture()
+
+    assert plan.method == "adb" and plan.shell is not None
+    assert plan.shell.serial == "192.168.1.5:40000"
+    assert plan.device["sdk"] == 33 and plan.device["model"] == "Pixel"
+    assert "--size 1080x2400" in " ".join(plan.argv())
+
+
+def test_an_unsupported_flag_falls_back_to_the_next_variant(fake_device):
+    """A build that dislikes --size must still start capturing."""
+    fake_device().rejects("--size")
+    recorder = Recorder(Config())
+    recorder.config.capture.method = "adb"
+    recorder.config.capture.size = "1080x2400"
+
+    plan = recorder._search_capture()
+
+    assert "--size" not in " ".join(plan.argv())
+    assert "--output-format=h264" in " ".join(plan.argv())
+
+
+def test_capture_returns_to_adb_when_it_comes_back(fake_device):
+    """The search runs again on every reconnect, so a returning phone is used."""
+    world = fake_device()
+    recorder = Recorder(Config())
+    recorder.config.capture.method = "adb"
+    recorder._search_capture()
+
+    world.ready("192.168.1.5:49999")
     recorder._reconnect("capture failed")
 
-    assert shell.serial == "192.168.1.5:43211"
-    assert shell.argv("screenrecord -", binary=True) == [
-        "adb", "-s", "192.168.1.5:43211", "exec-out", "screenrecord -",
-    ]
+    assert recorder.plan is not None
+    assert recorder.plan.shell is not None and recorder.plan.shell.serial == "192.168.1.5:49999"
+    assert "49999" in " ".join(recorder._capture_argv())
 
 
-def test_reconnect_keeps_the_serial_when_the_device_is_unreachable(stopped_recorder, monkeypatch):
-    recorder = stopped_recorder()
+def test_a_failed_search_never_leaves_the_old_path_in_place(fake_device, monkeypatch):
+    """When nothing works, the previous plan stays usable for the next restart."""
+    fake_device()
+    recorder = Recorder(Config())
     recorder.config.capture.method = "adb"
-    shell = recorder_module.DeviceShell("adb", "192.168.1.5:5555")
-    recorder.shell = shell
+    recorder.plan = plan = recorder._search_capture()
 
-    def fail(configured: str) -> str:
-        raise recorder_module.DeviceError("not connected")
-
-    monkeypatch.setattr(recorder_module, "resolve_serial", fail)
+    fake_device().ready()  # the phone disappears
+    monkeypatch.setattr(
+        "screen_timeline.android.shutil.which", lambda name: None if name == "su" else "/usr/bin/" + name
+    )
     recorder._reconnect("capture failed")
 
-    assert shell.serial == "192.168.1.5:5555"
+    assert recorder.plan is plan
+
+
+def test_root_capture_is_used_when_adb_cannot_record(fake_device):
+    """If the adb transport cannot stream the screen, root is tried next."""
+    fake_device().rejects("exec-out")
+    recorder = Recorder(Config())
+    recorder.config.capture.method = "adb"
+
+    plan = recorder._search_capture()
+
+    assert plan.method == "root"
+    assert plan.shell is not None and plan.shell.method == "root"
+    assert plan.argv()[0] == "su"
+
+
+def test_every_flag_variant_is_tried_before_giving_up(fake_device, monkeypatch):
+    fake_device().rejects("screenrecord")
+    monkeypatch.setattr(
+        "screen_timeline.android.shutil.which", lambda name: None if name == "su" else "/usr/bin/" + name
+    )
+    recorder = Recorder(Config())
+    recorder.config.capture.method = "adb"
+
+    with pytest.raises(recorder_module.DeviceError) as error:
+        recorder._search_capture()
+
+    message = str(error.value)
+    assert "no capture path worked" in message
+    assert message.count("screenrecord") >= 4

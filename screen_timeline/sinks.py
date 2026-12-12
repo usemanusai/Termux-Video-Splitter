@@ -823,6 +823,13 @@ class EmailSink(Sink):
         self.min_batch_age_s = float(self.options["flush_interval_s"])
         self._limit_bytes = int(self.options["max_batch_mb"]) * 1024 * 1024
         self._part = 0
+        # Recipients that refused a batch temporarily. They are the only ones
+        # a retry goes to, so nobody receives the same files twice.
+        self._pending_recipients: list[str] | None = None
+
+    @property
+    def recipients(self) -> list[str]:
+        return self._pending_recipients or list(self.options["recipients"])
 
     @classmethod
     def validate(cls, options: dict[str, Any]) -> list[str]:
@@ -852,7 +859,7 @@ class EmailSink(Sink):
         return problems
 
     def describe_location(self, session_id: str) -> str:
-        return "email to " + ", ".join(self.options["recipients"])
+        return "email to " + ", ".join(self.recipients)
 
     def _connect(self) -> smtplib.SMTP:
         host, port = self.options["smtp_host"], int(self.options["smtp_port"])
@@ -895,7 +902,7 @@ class EmailSink(Sink):
         self._part += 1
         message = EmailMessage()
         message["From"] = self.options["sender"]
-        message["To"] = ", ".join(self.options["recipients"])
+        message["To"] = ", ".join(self.recipients)
         message["Subject"] = f"{self.options['subject_prefix']} {session_id} part {self._part} ({len(chosen)} files)"
         lines = [f"Session {session_id}", f"{len(chosen)} attached files:", ""]
         lines += [f"{item.rel_path}  {item.caption}" for item in chosen]
@@ -934,11 +941,12 @@ class EmailSink(Sink):
             except (smtplib.SMTPException, OSError):
                 pass
         if refused:
-            # Some recipients took the message and rejected the rest. Retrying
-            # would mail the others twice, so a permanent refusal is reported
-            # as failed instead of delivered, and only a temporary one retries.
+            # Some recipients took the message and rejected the rest. A retry
+            # then goes only to those that refused, so the ones that already
+            # accepted never receive the same attachments twice.
             detail = "mail server refused " + ", ".join(sorted(refused))
             retry = any(code // 100 == 4 for code, _ in refused.values())
+            self._pending_recipients = sorted(refused) if retry else None
             return {
                 **results,
                 **{
@@ -948,6 +956,7 @@ class EmailSink(Sink):
                     for item in chosen
                 },
             }
+        self._pending_recipients = None
         for item in chosen:
             results[item.id] = Result(True)
         return results

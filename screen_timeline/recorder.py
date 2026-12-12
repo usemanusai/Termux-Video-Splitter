@@ -16,10 +16,17 @@ import signal
 import subprocess
 import threading
 import time
-from typing import Any, Callable
+from dataclasses import dataclass
+from typing import Any, Callable, Iterator
 
 from . import __version__
-from .android import UNLIMITED_RECORDING_SDK, DeviceError, DeviceShell, resolve_serial, screenrecord_command
+from .android import (
+    UNLIMITED_RECORDING_SDK,
+    DeviceError,
+    DeviceShell,
+    capture_command_variants,
+    find_device,
+)
 from .capture import NO_FRAME, CaptureError, FileCapture, FrameQueue, LiveCapture
 from .config import Config, state_dir
 from .daemon import QUEUE_NAME, TOUCH_MARKER, write_status
@@ -44,6 +51,18 @@ log = logging.getLogger("screen_timeline.recorder")
 # treats it as hung. The loop wakes many times a second, so this only trips
 # on a genuine stall.
 STALL_LIMIT_S = 60.0
+
+
+@dataclass
+class CapturePlan:
+    """One way of getting frames off the device, ready to be tried."""
+
+    method: str
+    shell: DeviceShell | None
+    argv: Callable[[], list[str]]
+    rotate_after: float | None
+    device: dict[str, Any]
+    probe: bool = True
 
 
 def _wake_lock(acquire: bool) -> None:
@@ -93,6 +112,7 @@ class Recorder:
         self.capture: LiveCapture | None = None
         self.touch: TouchLogger | None = None
         self.shell: DeviceShell | None = None
+        self.plan: CapturePlan | None = None
         self.summary: dict[str, Any] | None = None
         self.recovered: list[str] = []
         self._started_ms = now_ms()
@@ -110,10 +130,12 @@ class Recorder:
             "version": __version__,
             "pid": os.getpid(),
             "phase": self.phase,
-            "error": self.error,
+            # An error can carry the whole list of attempt lines; the status
+            # file is read by the menu, so keep it to one line.
+            "error": " ".join(self.error.split()),
             "started_ms": self._started_ms,
             "updated_ms": now_ms(),
-            "method": self.config.capture.method,
+            "method": self.plan.method if self.plan is not None else self.config.capture.method,
             "recovered_sessions": self.recovered,
         }
         session = self.session
@@ -198,46 +220,155 @@ class Recorder:
                 write_status(self.status())
                 os.kill(os.getpid(), signal.SIGKILL)
 
-    def _prepare_device(self) -> tuple[Callable[[], list[str]], float | None, dict[str, Any]]:
-        """Connect to the device and build the capture command."""
+    def _prepare_device(self) -> dict[str, Any]:
+        """Find a way to capture this screen, trying every path there is."""
+        plan = self._search_capture()
+        self.plan = plan
+        self.shell = plan.shell
+        if plan.shell is not None:
+            restore_touch_indicator(plan.shell)
+            capture = self.config.capture
+            if capture.show_touches:
+                try:
+                    previous = plan.shell.get_show_touches()
+                    marker = state_dir() / TOUCH_MARKER
+                    marker.write_text(f"{plan.shell.method}\n{plan.shell.serial}\n{previous}\n", encoding="utf-8")
+                    plan.shell.set_show_touches("1")
+                except (DeviceError, OSError) as error:
+                    log.warning("could not turn on the touch indicator: %s", error)
+        return plan.device
+
+    def _search_capture(self) -> CapturePlan:
+        """Build capture plans in preference order and keep the first that runs."""
+        self._search_notes = []
+        attempts: list[str] = self._search_notes
+        for plan in self._capture_plans():
+            reason = self._probe_plan(plan) if plan.probe else ""
+            if reason:
+                attempts.append(reason)
+                log.warning("capture path rejected: %s", reason)
+                continue
+            if plan.shell is not None and plan.device:
+                log.info(
+                    "capturing with %s on %s (%s, SDK %s)",
+                    plan.method, plan.shell.serial or "local", plan.device.get("model"), plan.device.get("sdk"),
+                )
+            return plan
+        if not attempts:
+            raise DeviceError(
+                "no capture path is configured: install adb (pkg install android-tools) or enable root capture"
+            )
+        raise DeviceError("no capture path worked:\n  " + "\n  ".join(attempts))
+
+    def _capture_plans(self) -> Iterator[CapturePlan]:
         capture = self.config.capture
-        if capture.method == "command":
-            fixed = list(capture.command)
-            return lambda: list(fixed), None, {}
-        serial = resolve_serial(capture.adb_serial) if capture.method == "adb" else ""
-        shell = DeviceShell(capture.method, serial)
-        self.shell = shell
-        restore_touch_indicator(shell)
-        facts = shell.facts()
-        unlimited = facts.sdk >= UNLIMITED_RECORDING_SDK
-        limit_s = 0 if unlimited else capture.segment_seconds
-        rotate_after = None if unlimited else capture.segment_seconds - capture.overlap_ms / 1000.0
-        command = screenrecord_command(capture, limit_s)
-        if capture.show_touches:
+        order = [capture.method] + [method for method in ("adb", "root", "command") if method != capture.method]
+        for method in order:
+            if method == "command":
+                if capture.command:
+                    fixed = list(capture.command)
+                    # An explicit command is the user's own choice: there is
+                    # nothing to verify against this device.
+                    yield CapturePlan("command", None, lambda: list(fixed), None, {}, probe=False)
+                continue
+            shell = self._shell_for(method)
+            if shell is None:
+                continue
             try:
-                previous = shell.get_show_touches()
-                marker = state_dir() / TOUCH_MARKER
-                marker.write_text(f"{capture.method}\n{serial}\n{previous}\n", encoding="utf-8")
-                shell.set_show_touches("1")
-            except (DeviceError, OSError) as error:
-                log.warning("could not turn on the touch indicator: %s", error)
-        device = {"model": facts.model, "release": facts.release, "sdk": facts.sdk, "screen": facts.screen}
-        return lambda: shell.argv(command, binary=True), rotate_after, device
+                facts = shell.facts()
+            except DeviceError as error:
+                log.warning("%s is not usable: %s", method, error)
+                continue
+            unlimited = facts.sdk >= UNLIMITED_RECORDING_SDK
+            limit_s = 0 if unlimited else capture.segment_seconds
+            rotate_after = None if unlimited else capture.segment_seconds - capture.overlap_ms / 1000.0
+            device = {"model": facts.model, "release": facts.release, "sdk": facts.sdk, "screen": facts.screen}
+            for command in capture_command_variants(capture, limit_s):
+                yield CapturePlan(
+                    method, shell, lambda command=command: shell.argv(command, binary=True), rotate_after, device
+                )
+
+    def _shell_for(self, method: str) -> DeviceShell | None:
+        if method == "root":
+            shell = DeviceShell("root", "")
+            return shell if shell.usable() else None
+        try:
+            serial, attempts = find_device(self.config.capture.adb_serial)
+        except DeviceError as error:
+            log.warning("adb search failed: %s", error)
+            self._search_notes.extend(line.strip() for line in str(error).splitlines()[-6:])
+            return None
+        for attempt in attempts:
+            log.debug("adb tried %s: %s", attempt.target, attempt.outcome)
+        if len(attempts) > 1:
+            log.info("reached %s after trying %s", serial, ", ".join(a.target for a in attempts[:-1]))
+        shell = DeviceShell("adb", serial)
+        return shell if shell.usable() else None
+
+    def _probe_plan(self, plan: CapturePlan) -> str:
+        """Run the planned capture briefly; empty result means it works."""
+        try:
+            argv = plan.argv()
+        except DeviceError as error:
+            return f"{plan.method}: {error}"
+        seconds = max(2.0, min(3.0, self.config.capture.segment_seconds))
+        try:
+            process = subprocess.Popen(
+                argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            )
+        except OSError as error:
+            return f"{plan.method}: cannot start the capture command ({error})"
+        try:
+            _, stderr = process.communicate(timeout=seconds + 6.0)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+            return f"{plan.method}: the capture command did not stop when its time limit expired"
+        if process.returncode == 0:
+            return ""
+        detail = (stderr or b"").decode("utf-8", "replace").strip().splitlines()
+        return f"{plan.method}: {' '.join(argv)} failed ({detail[-1] if detail else process.returncode})"
+
+    def _capture_argv(self) -> list[str]:
+        plan = self.plan
+        if plan is None:
+            raise CaptureError("no capture path has been established yet")
+        return plan.argv()
 
     def _reconnect(self, reason: str) -> None:
-        """Called by the capture supervisor after a failed segment."""
-        shell = self.shell
-        if self.config.capture.method == "adb" and shell is not None:
-            try:
-                serial = resolve_serial(shell.serial)
-            except DeviceError as error:
-                log.warning("device not reachable: %s", error)
-                return
-            if serial != shell.serial:
-                # Wireless debugging hands out a new port after a reconnect,
-                # so the running session and the touch reader have to follow.
-                log.warning("device reconnected as %s (was %s)", serial, shell.serial)
-                shell.serial = serial
+        """Called by the capture supervisor after a failed segment.
+
+        The whole search runs again, so a new wireless debugging port, a
+        restarting adb daemon or a capture flag this device dislikes all
+        resolve themselves without the user touching anything.
+        """
+        log.warning("capture failed (%s), searching for a working path again", reason)
+        try:
+            plan = self._search_capture()
+        except DeviceError as error:
+            log.warning("no capture path is available right now: %s", error)
+            return
+        previous, self.plan = self.plan, plan
+        if plan.shell is not None:
+            self.shell = plan.shell
+        self._restart_touch_reader(previous, plan)
+        log.info("capture resumed on %s", plan.method)
+
+    def _restart_touch_reader(self, previous: CapturePlan | None, plan: CapturePlan) -> None:
+        """Keep getevent on the same device the frames now come from."""
+        touch = self.touch
+        if touch is None or plan.shell is None:
+            return
+        old = previous.shell if previous is not None else None
+        if old is not None and (old.method, old.serial) == (plan.shell.method, plan.shell.serial):
+            return
+        if old is None:
+            # The reader already holds this shell object.
+            touch.replace_shell(plan.shell)
+            return
+        touch.stop()
+        self.touch = TouchLogger(plan.shell, self._on_touch)
+        self.touch.start()
 
     def _on_touch(self, event: TouchEvent) -> None:
         session = self.session
@@ -276,12 +407,14 @@ class Recorder:
             self._shutdown()
 
     def _record(self) -> int:
-        argv_factory, rotate_after, device = self._prepare_device()
+        device = self._prepare_device()
+        assert self.plan is not None
         _wake_lock(True)
         frames = FrameQueue(capacity=6, drop_oldest=True)
         capture_config = self.config.capture
         self.capture = LiveCapture(
-            argv_factory, frames, capture_config.flush_gap_ms, rotate_after, on_failure=self._reconnect
+            self._capture_argv, frames, capture_config.flush_gap_ms, self.plan.rotate_after,
+            on_failure=self._reconnect,
         )
         origin = now_ms()
         assert self.store is not None and self.delivery is not None

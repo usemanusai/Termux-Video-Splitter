@@ -325,6 +325,25 @@ def test_the_screen_that_settled_during_a_storage_pause_is_kept(home):
     assert len(files) == 2
 
 
+def test_a_transient_dropped_from_disk_does_not_hide_the_screen_from_recovery():
+    """A frame that was erased must not count as the state on disk."""
+    detector = ChangeDetector(DetectionConfig())
+    first = small(S.chat(LINES))
+    second = small(S.chat(LINES + ["Agent: new line"]))
+    initial = [o for o in detector.on_frame(make_frame(first, 0)) if isinstance(o, StoreRequest)][0]
+    detector.note_written(initial)
+    detector.on_frame(make_frame(second, 100))
+    settled = [o for o in detector.tick(1000) if isinstance(o, StoreRequest)][0]
+    detector.note_written(settled)
+
+    # The excursion to the second screen was a banner and has been deleted.
+    detector.note_dropped(initial.small)
+
+    recovered = detector.snapshot()
+    assert recovered is not None, "the screen on display is not on disk any more"
+    assert recovered.frame.ts_ms == 100
+
+
 def test_masking_leaves_the_source_frame_untouched():
     """A small screen is analysed without subsampling, so the mask must copy."""
     from screen_timeline.detector import Analyzer

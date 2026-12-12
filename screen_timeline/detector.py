@@ -194,6 +194,16 @@ class ChangeDetector:
         """
         self._written_small = request.small
 
+    def note_dropped(self, small: np.ndarray | None) -> None:
+        """A stored frame was erased, so it no longer represents the disk.
+
+        Transients (a notification banner, a mis-tap that is backed out) drop
+        frames that were written a moment ago. The state that remains on disk
+        is the one the screen returned to, and recovery has to compare
+        against that instead.
+        """
+        self._written_small = small
+
     def _store(self, frame: Frame, small: np.ndarray, trigger: str, change: float, box: Box | None) -> StoreRequest:
         self._ref_small = small
         self._last_store = frame.ts_ms
@@ -482,6 +492,13 @@ class StateTracker:
         self._tentative_departure = False
         if request.trigger in STATE_TRIGGERS:
             self._anchors.append(_Anchor(frame_id=frame_id, ts_ms=request.frame.ts_ms, small=request.small))
+
+    def anchor_small(self, frame_id: str) -> np.ndarray | None:
+        """The comparison image of a stored state the screen returned to."""
+        for anchor in reversed(self._anchors):
+            if anchor.frame_id == frame_id:
+                return anchor.small
+        return None
 
     def promote(self, frame_id: str) -> bool:
         """Treat a stored sample as a settled state the session may return to."""

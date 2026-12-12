@@ -9,7 +9,7 @@ import subprocess
 import time
 from typing import Any, Callable
 
-from .android import DeviceError, adb_connect, adb_devices, adb_pair
+from .android import DeviceError, adb_connect, adb_devices, adb_pair, find_device, pairing_candidates
 from .config import Config, ConfigError, config_path, load, save, validate
 from .sinks import SECRET_OPTIONS, SINK_TYPES, Option, SinkError, build_sinks, validate_sink_options
 
@@ -64,65 +64,93 @@ def _apply(config: Config, change: Callable[[Config], None]) -> bool:
 
 
 def setup_adb(config: Config) -> bool:
-    """Pair with and connect to the phone's own wireless debugging service."""
+    """Reach the phone however it can be reached, pairing only when needed."""
     if shutil.which("adb") is None:
         print("adb is not installed. Run: pkg install android-tools")
         return False
     print(
-        "\nADB lets Termux record this phone's screen. One-time preparation:\n"
+        "\nADB lets Termux record this phone's screen. The recorder finds the connection again "
+        "on its own, so this setup is normally needed once per phone.\n"
         "  1. Settings > About phone: tap 'Build number' seven times to unlock Developer options.\n"
         "  2. Settings > System > Developer options: turn on 'Wireless debugging' (needs Wi-Fi).\n"
-        "  3. Open Termux and that settings page side by side (split screen), because the\n"
+        "  3. Keep Termux and that settings page side by side (split screen), because the\n"
         "     pairing code is only valid while its dialog is visible.\n"
     )
+
+    print("  Searching for a way to reach this phone ...")
+    serial = ""
     try:
-        ready = [serial for serial, state in adb_devices().items() if state == "device"]
+        serial, attempts = find_device("")
     except DeviceError as error:
         print(f"  {error}")
-        return False
-    if ready and _ask_yes(f"Already connected to {ready[0]}. Use it", True):
-        serial = ready[0]
     else:
-        if _ask_yes("Pair now (needed once per phone)", True):
-            print("  In Wireless debugging tap 'Pair device with pairing code'.")
+        tried = ", ".join(reached.target for reached in attempts[:-1])
+        print(f"  Reached the phone at {serial}" + (f" after trying {tried}." if tried else "."))
+
+    if not serial:
+        if not _ask_yes("Pair now (needed once per phone)", True):
+            return False
+        code = _ask("  Six-digit pairing code from 'Pair device with pairing code'")
+        paired = False
+        try:
+            ports = pairing_candidates()
+        except DeviceError:
+            ports = []
+        for port in ports:
+            try:
+                adb_pair(port.rsplit(":", 1)[1], code)
+                print(f"  Paired through the announced port {port}.")
+                paired = True
+                break
+            except DeviceError as error:
+                print(f"  {port}: {error}")
+        if not paired:
             port = _ask("  Pairing port (the number after the colon in that dialog)")
-            code = _ask("  Six-digit pairing code")
             try:
                 adb_pair(port, code)
                 print("  Paired.")
             except DeviceError as error:
                 print(f"  {error}")
                 return False
-        port = _ask("Connect port (shown on the Wireless debugging page under 'IP address & Port')")
-        if not port.isdigit():
-            print("  The port must be a number.")
-            return False
-        serial = f"localhost:{port}"
         try:
-            if not adb_connect(serial) or adb_devices().get(serial) != "device":
-                print(f"  Could not connect to {serial}. Check the port and that pairing succeeded.")
-                return False
+            serial, _ = find_device("")
+            print(f"  Connected to {serial}.")
         except DeviceError as error:
             print(f"  {error}")
-            return False
-        print(f"  Connected to {serial}.")
+            port = _ask("  Connect port (under 'IP address & Port' on the Wireless debugging page)")
+            if not port.isdigit():
+                print("  The port must be a number.")
+                return False
+            try:
+                adb_connect(f"localhost:{port}")
+                serial, _ = find_device(f"localhost:{port}")
+            except DeviceError as connect_error:
+                print(f"  Could not connect: {connect_error}")
+                return False
+            print(f"  Connected to {serial}.")
 
     if not serial.endswith(":5555") and _ask_yes(
-        "Switch ADB to the fixed port 5555 until the next reboot? Recording can then reconnect by\n"
-        "itself and keeps working without Wi-Fi. Any device on the same network that you have\n"
-        "authorised before could connect to that port as well",
+        "Switch ADB to the fixed port 5555 until the next reboot? Reconnecting then works without\n"
+        "mDNS discovery. Any device on the same network that you have authorised before could\n"
+        "connect to that port as well",
         True,
     ):
         try:
-            subprocess.run(["adb", "-s", serial, "tcpip", "5555"], capture_output=True, timeout=20, stdin=subprocess.DEVNULL)
+            subprocess.run(
+                ["adb", "-s", serial, "tcpip", "5555"],
+                capture_output=True, timeout=20, stdin=subprocess.DEVNULL, check=False,
+            )
             time.sleep(2.5)
             fixed = "localhost:5555"
             if adb_connect(fixed) and adb_devices().get(fixed) == "device":
-                subprocess.run(["adb", "disconnect", serial], capture_output=True, timeout=10, stdin=subprocess.DEVNULL)
+                subprocess.run(
+                    ["adb", "disconnect", serial],
+                    capture_output=True, timeout=10, stdin=subprocess.DEVNULL, check=False,
+                )
                 serial = fixed
                 print("  Now connected on localhost:5555.")
             else:
-                print("  The fixed port did not come up, keeping the wireless debugging port.")
+                print("  The fixed port did not come up, keeping the current connection.")
         except (OSError, subprocess.TimeoutExpired, DeviceError) as error:
             print(f"  Could not switch ports: {error}")
     config.capture.method = "adb"

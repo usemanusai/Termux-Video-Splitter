@@ -268,11 +268,27 @@ class TouchLogger:
         self._shell = shell
         self._on_touch = on_touch
         self._stop = threading.Event()
+        self._reconnect = threading.Event()
         self._process: subprocess.Popen | None = None
         self._thread = threading.Thread(target=self._run, name="touch-logger", daemon=True)
         self.device: TouchDevice | None = None
         self.state = "starting"
         self.touches = 0
+
+    def replace_shell(self, shell: DeviceShell) -> None:
+        """Follow the capture onto a different device or transport.
+
+        The capture search can resolve a new wireless debugging port or fall
+        back to root, and the touch stream has to come from the same place.
+        """
+        self._shell = shell
+        self._reconnect.set()
+        process = self._process
+        if process is not None and process.poll() is None:
+            try:
+                process.terminate()
+            except OSError:
+                pass
 
     def start(self) -> None:
         self._thread.start()
@@ -297,13 +313,18 @@ class TouchLogger:
         return devices[0] if devices else None
 
     def _run(self) -> None:
-        self.device = self._discover()
-        if self.device is None:
-            self.state = "unavailable"
-            log.warning("no multi-touch input device found, touches will not be logged")
-            return
         backoff = 1.0
         while not self._stop.is_set():
+            if self.device is None or self._reconnect.is_set():
+                self._reconnect.clear()
+                self.device = self._discover()
+                if self.device is None:
+                    self.state = "unavailable"
+                    log.warning("no multi-touch input device found yet, retrying in %.0f s", backoff)
+                    self._stop.wait(backoff)
+                    backoff = min(30.0, backoff * 2)
+                    continue
+                backoff = 1.0
             mapper = ClockMapper()
             tracker = GestureTracker(self.device, mapper.to_wall_ms)
             try:
@@ -314,7 +335,9 @@ class TouchLogger:
             except OSError as error:
                 log.warning("cannot start touch logging: %s", error)
                 self.state = "unavailable"
-                return
+                self._stop.wait(backoff)
+                backoff = min(30.0, backoff * 2)
+                continue
             self.state = "running"
             assert self._process.stdout is not None
             for raw in iter(self._process.stdout.readline, b""):
@@ -333,7 +356,11 @@ class TouchLogger:
             self._process.wait()
             if self._stop.is_set():
                 break
-            self.state = "reconnecting"
-            self._stop.wait(backoff)
-            backoff = min(30.0, backoff * 2)
+            if not self._reconnect.is_set():
+                # The stream died on its own: find the panel again, its path
+                # can change when the device reconnects.
+                self.device = None
+                self.state = "reconnecting"
+                self._stop.wait(backoff)
+                backoff = min(30.0, backoff * 2)
         self.state = "stopped"
