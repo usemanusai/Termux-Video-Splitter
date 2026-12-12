@@ -84,7 +84,13 @@ def as_int(value: object, default: int = 0) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return default
     if isinstance(value, int):
-        # Already exact: a literal with hundreds of digits must survive.
+        # Already exact, but only usable while it fits the arithmetic the
+        # renderers do (they divide by 1000): anything past the float range
+        # is not a duration a bundle can mean.
+        try:
+            float(value)
+        except OverflowError:
+            return default
         return value
     number = float(value)
     return int(number) if math.isfinite(number) else default

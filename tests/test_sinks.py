@@ -381,6 +381,59 @@ def test_the_state_survives_even_a_very_long_refusal_list(tmp_path):
     store.close()
 
 
+def test_a_transient_failure_of_a_full_group_claims_no_refusals(tmp_path):
+    """Nothing was delivered, so the waiting set is the configured list as it is then."""
+    from screen_timeline.store import Store
+
+    store = Store(tmp_path / "queue.db")
+    session_dir = tmp_path / "sessions" / "s1"
+    (session_dir / "frames").mkdir(parents=True, exist_ok=True)
+    store.create_session("s1", "live", session_dir, 1000)
+    (session_dir / "frames" / "f000001.jpg").write_bytes(b"\xff\xd8 frame")
+    artifact_id = store.add_artifact("s1", "frame", "frames/f000001.jpg", 11, "d" * 64, 1000, "caption", "held")
+    store.release([artifact_id], {"frame": ["mail"]})
+
+    controller_module = pytest.importorskip("aiosmtpd.controller")
+
+    class Gone:
+        async def handle_RCPT(self, server, session, envelope, address, rcpt_options):
+            assert False, "no connection should reach the server"
+
+        async def handle_DATA(self, server, session, envelope):
+            return "250 OK"
+
+    import socket
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    controller = controller_module.Controller(Gone(), hostname="127.0.0.1", port=port, ready_timeout=10)
+    controller.start()
+    sink = EmailSink({
+        "name": "mail", "type": "email", "smtp_host": "127.0.0.1", "smtp_port": port, "security": "none",
+        "sender": "phone@example.com", "recipients": ["me@example.com", "other@example.com"], "max_batch_mb": 1,
+    })
+    first = sink.send(make_items(tmp_path, 1))
+    controller.stop()
+
+    assert not first[1].ok
+    assert first[1].state is None, "nobody refused: the item is not waiting on a subset"
+    store.mark_retry(artifact_id, "mail", first[1].error, first[1].retry_after_s,
+                     pending_state=json.dumps(first[1].state) if first[1].state else "")
+    assert store.pending("mail", 10, 10**13)[0].pending_state == ""
+
+    # A recipient added while the item waited must still receive it.
+    wider = EmailSink({
+        "name": "mail", "type": "email", "smtp_host": "127.0.0.1", "security": "none",
+        "sender": "phone@example.com",
+        "recipients": ["me@example.com", "other@example.com", "new@example.com"], "max_batch_mb": 1,
+    })
+    queued = store.pending("mail", 10, 10**13)
+    wider._seed_pending(queued)
+    assert wider._pending.get(artifact_id) is None, "the item goes to the whole current list"
+    store.close()
+
+
 def test_the_redirect_guard_rules():
     import urllib.parse
 
@@ -831,7 +884,9 @@ def test_email_sink_keeps_earlier_group_results_when_a_later_group_fails(tmp_pat
     assert results[waiting.id].ok, "the group that finished first keeps its delivery"
     assert not results[fresh.id].ok
     assert results[fresh.id].retry_after_s == 60
-    assert sink._pending[fresh.id] == frozenset({"me@example.com", "other@example.com"})
+    # The failed group went to every recipient, so nothing was refused: the
+    # next attempt goes to the whole list again, not to a frozen subset.
+    assert sink._pending.get(fresh.id) is None
     assert sink._pending.get(waiting.id) is None
 
 

@@ -694,14 +694,16 @@ def test_huge_integer_counts_cannot_break_the_library(server, tmp_path):
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest["counts"]["state_frames"] = int("1" + "0" * 400)
     manifest["counts"]["touches"] = 1e309  # parses to infinity
+    manifest["duration_ms"] = int("3" + "0" * 311)  # exact int, beyond float range
+    manifest["timeline"] = None
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     shutil.copytree(source, root / "20260143-070000-rrrr")
 
-    status, page = get(_base_url() + "/")
-    assert status == 200, "the library renders with unrepresentable counts"
-    assert "20260143-070000-rrrr" in page
-    status, document = get(_base_url() + "/api/session/20260143-070000-rrrr/skill")
-    assert status == 200
+    for path in ("/", "/session/20260143-070000-rrrr",
+                 "/api/session/20260143-070000-rrrr", "/api/session/20260143-070000-rrrr/skill",
+                 "/api/session/20260143-070000-rrrr/dataset"):
+        result = get(_base_url() + path)
+        assert result[0] == 200, f"{path} must survive an unrepresentable duration"
 
 
 def test_a_browser_style_multipart_upload_lands(server, tmp_path):

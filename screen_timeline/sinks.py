@@ -1016,13 +1016,21 @@ class EmailSink(Sink):
                 # One group failing must not throw away the verdicts the
                 # groups before it already earned: those items were sent and
                 # must not be mailed to everyone again on the next attempt.
-                # The waiting set travels with the result, so a restart
-                # cannot widen it back to everyone.
+                # The waiting set travels with the result, but only when it
+                # is a real subset: a group that went to every recipient was
+                # delivered to nobody, so the right restart behaviour is the
+                # configured list as it is then, new recipients included.
+                waiting = frozenset(addresses)
+                if waiting >= frozenset(self.recipients):
+                    waiting = frozenset()
                 for item in group:
-                    self._pending[item.id] = frozenset(addresses)
+                    if waiting:
+                        self._pending[item.id] = waiting
+                    else:
+                        self._pending.pop(item.id, None)
                     results[item.id] = Result(
                         False, str(error), retry_after_s=error.retry_after_s,
-                        state={"refused_recipients": sorted(addresses)},
+                        state={"refused_recipients": sorted(waiting)} if waiting else None,
                     )
         return results
 
