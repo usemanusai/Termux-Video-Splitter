@@ -58,6 +58,37 @@ To receive uploads on a laptop or server, only `receiver.py` is needed there:
 python3 receiver.py --dir ~/ScreenTimeline --port 8765 --token-file token.txt
 ```
 
+## The web dashboard
+
+On the machine that holds the sessions (the same folder `receiver.py` fills):
+
+```bash
+python3 dashboard.py --dir ~/ScreenTimeline --port 8080 --token-file token.txt
+```
+
+Open it in a browser and pass the token once as `?token=...`; a cookie keeps
+it for the visit. It shows the library of sessions with their counts and how
+each one ended, and a timeline viewer with the screenshots inline, filterable
+by kind (states, samples, touches, returns, removed transients, gaps) and
+steppable frame by frame with `j`/`k`.
+
+Two exports turn a session into something an AI coding agent can consume
+without the video, the phone, or this dashboard:
+
+- `GET /api/session/<id>/dataset` — JSONL with one object per frame, return
+  and touch. Frame objects carry `file` (the path inside the bundle) and `url` (a link
+  that works on the dashboard itself), and `ocr`: the text from
+  `<session>/ocr/<frame id>.txt` when an agent has written it, so the OCR
+  work is a plain drop-in folder with one text file per frame.
+- `GET /api/session/<id>/skill` — a SKILL.md-style procedure reconstructed
+  from the timeline itself: states are the screenshots the recorder kept,
+  actions are touches that changed the screen, transitions say which state
+  each action led to and how often it was seen.
+
+Sessions can also be uploaded back into the library as a zip (browser form
+or `PUT /upload` with the bearer token), which is how bundles move between
+machines. Like `receiver.py`, the dashboard only needs Python 3.8.
+
 ## Reaching the phone
 
 Android only gives the screen to the shell or root user, so from Termux that means ADB to the phone itself
