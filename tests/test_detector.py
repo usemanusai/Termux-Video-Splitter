@@ -153,7 +153,7 @@ def test_continuous_change_is_sampled_then_settles():
     # The final wording is a state: either stored as settled or promoted from the last sample.
     assert triggers[-1] == "settled" or any(isinstance(e, PromoteLast) for e in h.events)
     burst_times = [t for _, t, trig in h.stored if trig == "burst"]
-    gaps = [b - a for a, b in zip(burst_times, burst_times[1:])]
+    gaps = [b - a for a, b in zip(burst_times, burst_times[1:], strict=False)]
     assert all(950 <= gap <= 1300 for gap in gaps)
 
 

@@ -148,3 +148,42 @@ def test_offset_and_duration_labels_are_millisecond_precise():
     assert duration_label(2500) == "2.5 s"
     assert duration_label(90_000) == "1 min 30 s"
     assert duration_label(3_600_000) == "1 h 0 min"
+
+
+def test_dwell_and_changing_match_a_bruteforce_scan():
+    """Thousands of spans must not change what any frame reports."""
+    import random
+
+    from screen_timeline.timeline import MIN_ACTIVITY_MS, build_timeline
+
+    rng = random.Random(7)
+    journal: list[dict] = [{"ts": 0, "type": "session_start", "source": "live"}]
+    ts = 1_000
+    spans: list[tuple[int, int]] = []
+    while ts < 4_000_000:
+        length = rng.choice((MIN_ACTIVITY_MS, 5_000, 60_000))
+        spans.append((ts, ts + length))
+        journal.append({"ts": ts, "type": "motion", "start": ts, "end": ts + length, "stored": 0})
+        ts += length + rng.randint(20_000, 200_000)
+    frames = [rng.randint(1_000, 4_000_000) for _ in range(2_000)]
+    for i, frame_ts in enumerate(sorted(frames)):
+        journal.append(
+            {"ts": frame_ts, "type": "frame", "id": f"f{i}", "file": f"{i}.jpg", "trigger": "settled",
+             "change": 0.0, "bytes": 1}
+        )
+    journal.append({"ts": 5_000_000, "type": "session_end"})
+
+    bundle, _rows = build_timeline(journal, 0)
+
+    state_frames = [row for row in _rows if row["type"] == "frame" and row["class"] == "state"]
+    assert len(state_frames) == len(frames)
+    for row in state_frames:
+        ts_ms = row["t_ms"]
+        expected_dwell = next(
+            (start - ts_ms for start, _end in spans if start > ts_ms), 5_000_000 - ts_ms
+        )
+        expected_changing = next(
+            (ts_ms - start for start, end in spans if start <= ts_ms <= end), 0
+        )
+        assert row["dwell_ms"] == expected_dwell
+        assert row["changing_ms"] == expected_changing

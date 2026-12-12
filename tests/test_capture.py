@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import pytest
 import random
 import sys
 import time
@@ -65,7 +66,7 @@ def test_sparse_live_stream_is_decoded_without_waiting_for_the_next_frame(tmp_pa
             if isinstance(item, Frame):
                 arrivals.append((time.time() * 1000, item))
         assert len(arrivals) == 3
-        for (seen_ms, frame), (due_ms, _) in zip(arrivals, steps):
+        for (seen_ms, frame), (due_ms, _) in zip(arrivals, steps, strict=False):
             # Stamped when the bytes arrived, available well before the next frame is sent.
             assert abs((frame.ts_ms - started) - due_ms) < 400
             assert seen_ms - frame.ts_ms < 500
@@ -96,7 +97,7 @@ def test_rotation_overlaps_segments_without_a_gap(tmp_path):
     assert len({frame.segment for frame in got}) >= 3
     # Every second of the script was seen: distinct content keeps arriving across segment changes.
     stamps = sorted(frame.ts_ms for frame in got)
-    assert max(b - a for a, b in zip(stamps, stamps[1:])) < 1600
+    assert max(b - a for a, b in zip(stamps, stamps[1:], strict=False)) < 1600
 
 
 def test_failed_capture_is_retried_and_the_gap_is_reported(tmp_path):
@@ -162,3 +163,97 @@ def test_file_capture_rejects_a_file_without_video(tmp_path):
     bogus.write_bytes(b"this is not a video")
     with pytest.raises(CaptureError):
         FileCapture(str(bogus), FrameQueue(4, drop_oldest=False))
+
+
+def test_probe_video_interpolates_unreadable_timestamps(monkeypatch):
+    """A frame without a readable pts keeps its place in the timeline."""
+    from screen_timeline import capture as capture_module
+
+    facts = {"width": "64", "height": "64", "avg_frame_rate": "30/1", "duration": "0.2"}
+
+    def fake_run(*_args, **_kwargs):
+        import subprocess
+        return subprocess.CompletedProcess([], 0, "\n".join(f"{k}={v}" for k, v in facts.items()), "")
+
+    monkeypatch.setattr(capture_module.subprocess, "run", fake_run)
+
+    class FakeStdout:
+        def __init__(self):
+            self.lines = ["0.000,0.000,K", "N/A,N/A,K", "0.100,0.066,K"]
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            if not self.lines:
+                raise StopIteration
+            return self.lines.pop(0)
+
+    class FakeProcess:
+        stdout = FakeStdout()
+
+        def wait(self, timeout=None):
+            return 0
+
+        def poll(self):
+            return 0
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(capture_module.subprocess, "Popen", lambda *a, **k: FakeProcess())
+    monkeypatch.setattr(capture_module, "_terminate", lambda *a, **k: None)
+
+    info, timeline = capture_module.probe_video("whatever.mp4")
+
+    assert info.frame_count == 3
+    assert timeline == [0, 50, 100], "the frame without a pts sits between its neighbours"
+
+
+def test_probe_video_gives_up_on_a_hung_index(monkeypatch):
+    """ffprobe hanging on the frame index must not hang the import for ever."""
+    import time as time_module
+
+    from screen_timeline import capture as capture_module
+    from screen_timeline.capture import CaptureError
+
+    def fake_run(*_args, **_kwargs):
+        import subprocess
+        return subprocess.CompletedProcess([], 0, "width=64\nheight=64\navg_frame_rate=30/1\nduration=100", "")
+
+    monkeypatch.setattr(capture_module.subprocess, "run", fake_run)
+
+    class SlowStdout:
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            time_module.sleep(0.02)
+            return "1.0,1.0,K\n"
+
+    class FakeProcess:
+        stdout = SlowStdout()
+
+        def wait(self, timeout=None):
+            return 0
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(capture_module.subprocess, "Popen", lambda *a, **k: FakeProcess())
+    monkeypatch.setattr(capture_module, "_terminate", lambda *a, **k: None)
+    monkeypatch.setattr(capture_module, "PACKET_READ_TIMEOUT_S", 0.1)
+
+    with pytest.raises(CaptureError) as error:
+        capture_module.probe_video("whatever.mp4")
+
+    assert "took longer than" in str(error.value)

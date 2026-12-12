@@ -35,6 +35,10 @@ class CaptureError(RuntimeError):
     pass
 
 
+# Reading the frame index of a huge file must not hang the import for ever.
+PACKET_READ_TIMEOUT_S = 600.0
+
+
 def _enlarge_pipe(stream: BinaryIO) -> None:
     """Ask the kernel for a 1 MiB pipe so full frames move in fewer wake-ups."""
     try:
@@ -520,29 +524,60 @@ def probe_video(path: str) -> tuple[VideoInfo, list[int]]:
         )
     except OSError as error:
         raise CaptureError(f"ffprobe failed: {error}") from error
-    stamps: list[float] = []
-    missing = 0
+    stamps: list[float | None] = []
     assert packets.stdout is not None
-    for line in packets.stdout:
-        parts = line.strip().split(",")
-        if len(parts) < 3:
-            continue
-        if "D" in parts[2]:
-            continue
-        value = parts[0] if parts[0] not in ("", "N/A") else parts[1]
-        try:
-            stamps.append(float(value))
-        except ValueError:
-            missing += 1
-    packets.wait()
-    if not stamps:
+    deadline = time.monotonic() + PACKET_READ_TIMEOUT_S
+    try:
+        for line in packets.stdout:
+            parts = line.strip().split(",")
+            if len(parts) < 3:
+                continue
+            if "D" in parts[2]:
+                continue
+            value = parts[0] if parts[0] not in ("", "N/A") else parts[1]
+            try:
+                stamps.append(float(value))
+            except ValueError:
+                # The timestamp exists but is not readable; the frame is kept
+                # and its position is filled in below.
+                stamps.append(None)
+            if time.monotonic() > deadline:
+                raise CaptureError(
+                    f"reading the frame index took longer than {PACKET_READ_TIMEOUT_S:.0f} s"
+                )
+    finally:
+        # A hung ffprobe (a huge file on a slow network mount) must not hang
+        # the import for ever.
+        _terminate(packets, grace_s=2.0)
+    if not any(stamp is not None for stamp in stamps):
         raise CaptureError("the video stream has no readable frames")
-    stamps.sort()
-    origin = stamps[0]
+    known = sorted(stamp for stamp in stamps if stamp is not None)
+    origin = known[0]
     step_ms = 1000.0 / rate
-    timeline = [int(round((s - origin) * 1000)) for s in stamps]
-    for _ in range(missing):
-        timeline.append(int(round(timeline[-1] + step_ms)))
+    # Frames with an unreadable timestamp are interpolated between their
+    # neighbours in stream order, so the timeline keeps its shape instead of
+    # pushing them all to the end. The filled list is sorted afterwards,
+    # because packets arrive in decode order while the timeline is
+    # presentation order.
+    resolved: list[float] = []
+    previous: float | None = None
+    pending = 0
+    for stamp in stamps:
+        if stamp is None:
+            pending += 1
+            continue
+        if pending and previous is not None:
+            gap = (stamp - previous) / (pending + 1)
+            resolved.extend(previous + gap * index for index in range(1, pending + 1))
+        elif pending:
+            resolved.extend(stamp - step_ms * index for index in range(pending, 0, -1))
+        pending = 0
+        previous = stamp
+        resolved.append(stamp)
+    if pending:
+        resolved.extend(known[-1] + step_ms * index for index in range(1, pending + 1))
+    resolved.sort()
+    timeline = [int(round((stamp - origin) * 1000)) for stamp in resolved]
     duration_ms = timeline[-1] + int(round(step_ms))
     info = VideoInfo(int(facts["width"]), int(facts["height"]), duration_ms, len(timeline))
     return info, timeline

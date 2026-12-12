@@ -248,6 +248,14 @@ def _destinations_menu(config: Config) -> None:
                 suggestion = f"{type_name}{counter}"
                 counter += 1
             name = _ask("  Short name", suggestion).lower()
+            if not name:
+                print("  A name is required.")
+                continue
+            if name in taken:
+                # The name is the delivery queue's identity, so a duplicate
+                # would merge two destinations' queues into one.
+                print(f"  '{name}' is already in use. Pick another name.")
+                continue
             created = _edit_sink({"name": name, "type": type_name, "enabled": True})
             if created is not None and _apply(config, lambda c, e=created: c.sinks.append(dict(e))):
                 print(f"  Added {name}.")

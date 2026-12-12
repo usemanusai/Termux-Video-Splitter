@@ -495,16 +495,27 @@ class HttpSink(Sink):
                 "X-Screen-Timeline-Caption": urllib.parse.quote(item.caption, safe=" ,.:;()+-=/%#"),
             }
         )
-        connection = _http_connection(base, float(self.options["timeout_s"]), bool(self.options["verify_tls"]))
-        try:
-            with open(item.path, "rb") as body:
-                connection.request(self.options["method"], path, body=body, headers=headers)
-                response = connection.getresponse()
-                detail = response.read(400).decode("utf-8", "replace").strip()
-        except (OSError, http.client.HTTPException) as error:
-            raise SinkUnavailable(f"cannot reach {base.hostname}: {error}", retry_after_s=30) from error
-        finally:
-            connection.close()
+        # One redirect is followed: a server moved to https or a new path
+        # must not turn into a permanent failure for every file.
+        for attempt in range(2):
+            connection = _http_connection(base, float(self.options["timeout_s"]), bool(self.options["verify_tls"]))
+            try:
+                with open(item.path, "rb") as body:
+                    connection.request(self.options["method"], path, body=body, headers=headers)
+                    response = connection.getresponse()
+                    detail = response.read(400).decode("utf-8", "replace").strip()
+            except (OSError, http.client.HTTPException) as error:
+                raise SinkUnavailable(f"cannot reach {base.hostname}: {error}", retry_after_s=30) from error
+            finally:
+                connection.close()
+            if response.status in (301, 302, 307, 308) and attempt == 0:
+                location = response.getheader("Location", "")
+                target = urllib.parse.urljoin(self.options["url"], location)
+                parts = urllib.parse.urlsplit(target)
+                if parts.scheme in ("http", "https") and parts.hostname:
+                    base, path = parts, parts.path or "/"
+                    continue
+            break
         status = response.status
         if 200 <= status < 300:
             return Result(True)
@@ -828,6 +839,33 @@ class EmailSink(Sink):
         # files twice, and items queued later still reach everyone.
         self._pending: dict[int, frozenset[str]] = {}
 
+    @staticmethod
+    def _refused_from_error(item: Artifact) -> frozenset[str]:
+        """The recipients a previous attempt could not deliver this item to.
+
+        The refusal is stored with the queued item (its delivery error), so
+        it survives a restart of the whole recorder. The wording is written
+        by :meth:`_send_group` and the addresses are validated on save, which
+        makes the parse safe.
+        """
+        error = item.last_error
+        marker = "mail server refused "
+        if marker not in error:
+            return frozenset()
+        addresses = error[error.index(marker) + len(marker) :].split(";")[0].strip()
+        return frozenset(
+            address.strip() for address in addresses.split(",") if address.strip() and _EMAIL.match(address.strip())
+        )
+
+    def _seed_pending(self, items: list[Artifact]) -> None:
+        """Restore the waiting sets of items this sink has not seen since a restart."""
+        for item in items:
+            if item.id in self._pending:
+                continue
+            refused = self._refused_from_error(item)
+            if refused and set(refused) <= set(self.recipients):
+                self._pending[item.id] = refused
+
     @property
     def recipients(self) -> list[str]:
         return list(self.options["recipients"])
@@ -880,6 +918,7 @@ class EmailSink(Sink):
         return client
 
     def send(self, items: list[Artifact]) -> dict[int, Result]:
+        self._seed_pending(items)
         results: dict[int, Result] = {}
         chosen: list[Artifact] = []
         total = 0
@@ -971,7 +1010,7 @@ class EmailSink(Sink):
         if refused:
             # The recipients that took the message have their copy; only they
             # are dropped from the next attempt for these items.
-            detail = "mail server refused " + ", ".join(sorted(refused))
+            detail = f"mail server refused {', '.join(sorted(refused))}; not delivered to everyone"
             retry = any(code // 100 == 4 for code, _ in refused.values())
             waiting = frozenset(refused)
             for item in group:

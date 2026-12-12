@@ -38,8 +38,10 @@ import re
 import shutil
 import ssl
 import sys
+import tempfile
 import threading
 import zlib
+from typing import BinaryIO
 import zipfile
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -51,6 +53,39 @@ SAFE_PART = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 # part of the bundle, so the rules are traversal-only: no "." or "..", and
 # nothing that looks like a leftover partial write.
 BUNDLE_PART = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+
+def as_number(value: object, default: float = 0.0) -> float:
+    """The number a bundle field claims to be, or the default.
+
+    Unlike :func:`as_int` this keeps fractions: coordinates and change
+    percentages are floats in real bundles.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    return float(value)
+
+
+def as_int(value: object, default: int = 0) -> int:
+    """The integer a bundle field claims to be, or the default.
+
+    Bundle JSON is untrusted: a crafted manifest may carry a string or an
+    object where a number belongs, and a server-side crash on that is worse
+    than a coerced zero.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    return int(value)
+
+
+def as_dict(value: object) -> dict:
+    """The object a bundle field claims to be, or an empty one."""
+    return value if isinstance(value, dict) else {}
+
+
+def as_str(value: object, default: str = "") -> str:
+    """The string a bundle field claims to be, or the default."""
+    return value if isinstance(value, str) else default
 
 
 def safe_bundle_parts(parts: list[str]) -> bool:
@@ -85,6 +120,10 @@ class Session:
             return iso_to_ms(started)
         return 0
 
+    @property
+    def duration_ms(self) -> int:
+        return as_int(self.manifest.get("duration_ms"))
+
     def timeline(self) -> list[dict]:
         return read_jsonl(self.directory / "timeline.jsonl")
 
@@ -107,6 +146,15 @@ class Session:
             return path.read_text(encoding="utf-8").strip()
         except OSError:
             return ""
+
+
+def _sha256_of(path: Path) -> str:
+    """SHA-256 of a file, read in blocks so size never matters."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def iso_to_ms(stamp: str) -> int:
@@ -298,15 +346,15 @@ def skill_document(session: Session) -> str:
         elif kind == "touch" and record.get("effect") == "screen_changed":
             pending = (
                 current or "",
-                str(record.get("gesture")),
-                round(float(record.get("x") or 0) * 100),
-                round(float(record.get("y") or 0) * 100),
+                as_str(record.get("gesture")),
+                round(as_number(record.get("x")) * 100),
+                round(as_number(record.get("y")) * 100),
             )
 
-    counts = session.manifest.get("counts", {})
-    detection = session.manifest.get("detection", {})
-    device = session.manifest.get("device") or {}
-    screen = session.manifest.get("screen") or {}
+    counts = as_dict(session.manifest.get("counts"))
+    detection = as_dict(session.manifest.get("detection"))
+    device = as_dict(session.manifest.get("device"))
+    screen = as_dict(session.manifest.get("screen"))
     ocr_frames = sum(1 for r in states if session.ocr_text(str(r.get("id"))))
     gaps = [r for r in timeline if r.get("type") == "capture_gap"]
 
@@ -321,21 +369,25 @@ def skill_document(session: Session) -> str:
     lines.append("")
     lines.append("## Facts")
     lines.append("")
-    duration = session.manifest.get("duration_ms") or 0
+    duration = session.duration_ms
     lines.append(f"- Duration: {duration / 1000:.0f} s, {session.manifest.get('source', 'live')} recording")
     if device:
-        lines.append(f"- Device: {device.get('model', 'unknown')}, Android {device.get('release', '?')}, SDK {device.get('sdk', '?')}")
+        lines.append(
+            f"- Device: {as_str(device.get('model'), 'unknown')}, Android "
+            f"{as_str(device.get('release'), '?')}, SDK {as_int(device.get('sdk'))}"
+        )
     if screen:
-        lines.append(f"- Screen: {screen.get('width', '?')}x{screen.get('height', '?')}")
+        lines.append(f"- Screen: {as_int(screen.get('width'))}x{as_int(screen.get('height'))}")
     lines.append(
         f"- {counts.get('frames', 0)} screenshots kept "
         f"({counts.get('state_frames', 0)} states, {counts.get('sample_frames', 0)} samples), "
         f"{counts.get('returns', 0)} returns, {counts.get('transients_removed', 0)} transients removed, "
         f"{counts.get('touches', 0)} touches"
     )
-    if session.manifest.get("resumed_from"):
-        lines.append(f"- Continues session `{session.manifest['resumed_from']}` (the previous run was interrupted)")
-    lines.append(f"- End: {session.manifest.get('end_reason', 'unknown')}")
+    resumed_from = as_str(session.manifest.get("resumed_from"))
+    if resumed_from:
+        lines.append(f"- Continues session `{resumed_from}` (the previous run was interrupted)")
+    lines.append(f"- End: {as_str(session.manifest.get('end_reason'), 'unknown')}")
     lines.append("")
     lines.append("## How to read this bundle")
     lines.append("")
@@ -356,9 +408,9 @@ def skill_document(session: Session) -> str:
     lines.append("## States")
     lines.append("")
     for record in states:
-        stamp = record.get("time") or f"+{int(record.get('t_ms') or 0) / 1000:.1f} s"
+        stamp = as_str(record.get("time")) or f"+{as_int(record.get('t_ms')) / 1000:.1f} s"
         dwell = record.get("dwell_ms")
-        stayed = f", stayed {dwell / 1000:.1f} s" if isinstance(dwell, int) else ""
+        stayed = f", stayed {as_int(dwell) / 1000:.1f} s" if as_int(dwell) else ""
         text = session.ocr_text(str(record.get("id")))
         summary = f' — "{text[:120]}"' if text else ""
         lines.append(f"- `{record.get('id')}` at {stamp} (`{record.get('file')}`){stayed}{summary}")
@@ -388,8 +440,8 @@ def skill_document(session: Session) -> str:
         lines.append("")
         for record in returns:
             lines.append(
-                f"- At {record.get('time') or record.get('t_ms')}: back on `{record.get('same_as')}` "
-                f"after {int(record.get('away_ms') or 0) / 1000:.1f} s away"
+                f"- At {as_str(record.get('time')) or as_int(record.get('t_ms'))}: back on "
+                f"`{as_str(record.get('same_as'))}` after {as_int(record.get('away_ms')) / 1000:.1f} s away"
             )
         lines.append("")
     if gaps:
@@ -397,8 +449,9 @@ def skill_document(session: Session) -> str:
         lines.append("")
         for record in gaps:
             lines.append(
-                f"- Capture gap of {int(record.get('duration_ms') or 0) / 1000:.1f} s at "
-                f"{record.get('time') or record.get('t_ms')}: {record.get('reason') or 'stream interrupted'}"
+                f"- Capture gap of {as_int(record.get('duration_ms')) / 1000:.1f} s at "
+                f"{as_str(record.get('time')) or as_int(record.get('t_ms'))}: "
+                f"{as_str(record.get('reason')) or 'stream interrupted'}"
             )
         lines.append("")
     lines.append("## Using this with an agent")
@@ -422,16 +475,18 @@ def skill_document(session: Session) -> str:
 # ------------------------------------------------------------------ zip upload
 
 
-def unpack_session_zip(root: Path, payload: bytes, replace: bool = False) -> tuple[str, dict]:
+def unpack_session_zip(root: Path, payload: bytes | Path, replace: bool = False) -> tuple[str, dict]:
     """Validate and unpack one session zip atomically.
 
-    The archive must contain a ``manifest.json`` either at the top level or
-    inside exactly one directory, and every other entry must live under that
-    same root, so an archive can never scatter files outside the session or
-    escape the store with ``..`` tricks.
+    The archive may arrive as bytes or as a path to a file on disk; the path
+    form keeps large uploads out of memory. The archive must contain a
+    ``manifest.json`` either at the top level or inside exactly one directory,
+    and every other entry must live under that same root, so an archive can
+    never scatter files outside the session or escape the store with ``..``
+    tricks.
     """
     try:
-        archive = zipfile.ZipFile(io.BytesIO(payload))
+        archive = zipfile.ZipFile(payload if isinstance(payload, Path) else io.BytesIO(payload))
     except zipfile.BadZipFile as error:
         raise ValueError(f"not a zip archive: {error}") from None
     names = archive.namelist()
@@ -460,6 +515,10 @@ def unpack_session_zip(root: Path, payload: bytes, replace: bool = False) -> tup
         raise ValueError(f"the archive mixes sessions: {outside[0]!r} is outside {prefix!r}")
     try:
         manifest = json.loads(archive.read(manifest_name).decode("utf-8"))
+    except (zipfile.BadZipFile, zlib.error, EOFError) as error:
+        # The manifest entry itself can carry a broken stream; that is a
+        # client error exactly like a corrupt frame entry.
+        raise ValueError(f"corrupt entry {manifest_name!r} in the archive: {error}") from None
     except (ValueError, UnicodeDecodeError) as error:
         raise ValueError(f"manifest.json is not readable: {error}") from None
     if not isinstance(manifest, dict) or not manifest.get("session_id"):
@@ -584,15 +643,15 @@ def _session_rows(sessions: list[Session]) -> str:
     rows = []
     for session in sessions:
         manifest = session.manifest
-        counts = manifest.get("counts", {})
+        counts = as_dict(manifest.get("counts"))
         reason = str(manifest.get("end_reason", "unknown"))
         complete = bool(manifest.get("complete"))
         badge_class = "ok" if complete and reason in ("stopped",) else ("warn" if reason in ("interrupted",) else "stop")
-        states = counts.get("state_frames", "?")
-        samples = counts.get("sample_frames", "?")
-        duration = int(manifest.get("duration_ms") or 0) / 1000
+        duration = session.duration_ms / 1000
         ocr_dir = session.directory / OCR_DIR
         ocr_count = len(list(ocr_dir.glob("*.txt"))) if ocr_dir.is_dir() else 0
+        states = as_int(counts.get("state_frames"))
+        samples = as_int(counts.get("sample_frames"))
         rows.append(
             "<tr>"
             f"<td><a href='/session/{quote(session.session_id)}'>{_escape(session.session_id)}</a></td>"
@@ -667,7 +726,7 @@ def _help_page() -> str:
 def _viewer_page(session: Session) -> str:
     timeline = session.timeline()
     manifest = session.manifest
-    counts = manifest.get("counts", {})
+    counts = as_dict(manifest.get("counts"))
     payload = json.dumps(
         {
             "session": session.session_id,
@@ -951,71 +1010,186 @@ class Dashboard(BaseHTTPRequestHandler):
         if length > self.max_bytes:
             self._json(413, {"ok": False, "error": f"larger than the limit of {self.max_bytes} bytes"}, close=True)
             return
-        payload = self._read_body(length)
         content_type = self.headers.get("Content-Type", "")
         replace = self.headers.get("X-Replace", "") == "1" or "replace=1" in urlsplit(self.path).query
-        if content_type.startswith("multipart/form-data"):
-            parsed = self._multipart_form(payload, content_type)
-            if parsed is None:
-                self._json(400, {"ok": False, "error": "no file part in the form"}, close=True)
-                return
-            payload, form_replace = parsed
-            replace = replace or form_replace
-        digest = hashlib.sha256(payload).hexdigest()
+        handle = tempfile.NamedTemporaryFile(prefix="screen-timeline-upload-", suffix=".bin", delete=False)
+        upload_path = Path(handle.name)
         try:
-            session_id, manifest = unpack_session_zip(self.root, payload, replace)
-        except ValueError as error:
-            self._json(422, {"ok": False, "error": str(error), "sha256": digest}, close=True)
-            return
-        self._json(201, {"ok": True, "session_id": session_id, "bytes": len(payload), "sha256": digest}, close=True)
+            with handle:
+                written = self._stream_body(handle, length)
+            if written is None:
+                self._json(400, {"ok": False, "error": "the upload ended early"}, close=True)
+                return
+            if content_type.startswith("multipart/form-data"):
+                parsed = self._multipart_from_file(upload_path, content_type)
+                if parsed is None:
+                    self._json(400, {"ok": False, "error": "no file part in the form"}, close=True)
+                    return
+                archive_path, form_replace = parsed
+                replace = replace or form_replace
+            else:
+                archive_path = upload_path
+            digest = _sha256_of(archive_path)
+            try:
+                session_id, _manifest = unpack_session_zip(self.root, archive_path, replace)
+            except ValueError as error:
+                self._json(422, {"ok": False, "error": str(error), "sha256": digest}, close=True)
+                return
+            self._json(
+                201, {"ok": True, "session_id": session_id, "bytes": archive_path.stat().st_size, "sha256": digest},
+                close=True,
+            )
+        finally:
+            try:
+                upload_path.unlink()
+            except OSError:
+                pass
+            part = upload_path.with_name(upload_path.name + ".part")
+            try:
+                part.unlink()
+            except OSError:
+                pass
 
-    def _read_body(self, length: int) -> bytes:
-        blocks: list[bytes] = []
-        remaining = length
-        while remaining > 0:
-            block = self.rfile.read(min(remaining, 1 << 20))
-            if not block:
-                break
-            blocks.append(block)
-            remaining -= len(block)
-        return b"".join(blocks)
+    def _multipart_from_file(self, body_path: Path, content_type: str) -> tuple[Path, bool] | None:
+        """Cut the uploaded file part out of the on-disk form body.
 
-    def _multipart_form(self, body: bytes, content_type: str) -> tuple[bytes, bool] | None:
-        """The file and the checkbox of a browser form upload.
-
-        The form has no query string and browsers set no headers, so the
-        replace decision has to come from its own field here.
+        The whole body never passes through memory: boundaries are found by
+        scanning the file, and the file part is streamed in chunks into its
+        own temporary file, which then feeds the unpacker. The replace
+        checkbox is read from its own form field, because the form has no
+        query string and browsers set no headers.
         """
         match = re.search(r'boundary="?([^";]+)"?', content_type)
         if not match:
             return None
         boundary = ("--" + match.group(1)).encode("utf-8")
-        file_payload: bytes | None = None
+        size = body_path.stat().st_size
+        part_path: Path | None = None
         replace = False
-        for section in body.split(boundary)[1:]:
-            if section in (b"--\r\n", b"--", b"\r\n"):
-                continue
-            if b"\r\n\r\n" not in section:
-                continue
-            headers, _, content = section.partition(b"\r\n\r\n")
-            header_text = headers.decode("utf-8", "replace")
-            if content.endswith(b"\r\n"):
-                content = content[:-2]
-            name_match = re.search(r'name="([^"]+)"', header_text)
-            name = name_match.group(1) if name_match else ""
-            if name == "session" or "filename=" in header_text:
-                if content:
-                    file_payload = content
-            elif name == "replace":
-                replace = content.strip() == b"1"
-        if file_payload is None:
+        with open(body_path, "rb") as body:
+            if size < len(boundary):
+                return None
+            if body.read(len(boundary)) != boundary:
+                return None
+            cursor = len(boundary)
+            while cursor < size:
+                header_end = _find_in_file(body, b"\r\n\r\n", cursor, limit=65536)
+                if header_end is None:
+                    break
+                body.seek(cursor)
+                header_text = body.read(header_end - cursor).decode("utf-8", "replace")
+                content_start = header_end + 4
+                boundary_at = _find_in_file(body, boundary, content_start)
+                if boundary_at is None:
+                    break
+                # The CRLF in front of the next boundary is framing, not data.
+                content_end = boundary_at - 2 if boundary_at >= content_start + 2 else content_start
+                name_match = re.search(r'name="([^"]+)"', header_text)
+                name = name_match.group(1) if name_match else ""
+                if name == "session" or "filename=" in header_text:
+                    if content_end > content_start:
+                        part_path = body_path.with_name(body_path.name + ".part")
+                        with open(part_path, "wb") as out:
+                            _stream_file_range(body, content_start, content_end, out)
+                elif name == "replace":
+                    body.seek(content_start)
+                    replace = body.read(max(0, content_end - content_start)).strip() == b"1"
+                body.seek(boundary_at + len(boundary))
+                trailing = body.read(2)
+                cursor = boundary_at + len(boundary) + len(trailing)
+                if trailing == b"--":
+                    break
+        if part_path is None:
             return None
-        return file_payload, replace
+        return part_path, replace
+
+    def _stream_body(self, handle: BinaryIO, length: int) -> int | None:
+        """Copy the request body to ``handle``; None when it ended early."""
+        remaining = length
+        while remaining > 0:
+            block = self.rfile.read(min(remaining, 1 << 20))
+            if not block:
+                return None
+            handle.write(block)
+            remaining -= len(block)
+        handle.flush()
+        os.fsync(handle.fileno())
+        return length
+
+def _find_in_file(handle: BinaryIO, needle: bytes, start: int, limit: int | None = None) -> int | None:
+    """Absolute offset of ``needle`` at or after ``start``, read in chunks.
+
+    ``limit`` bounds how far past ``start`` the search may run, for headers
+    whose length an attacker controls.
+    """
+    handle.seek(start)
+    window = b""
+    base = start
+    while True:
+        block = handle.read(1 << 20)
+        if not block:
+            return None
+        window += block
+        index = window.find(needle)
+        if index >= 0:
+            return base + index
+        if limit is not None and len(window) > limit:
+            return None
+        keep = max(0, len(window) - (len(needle) - 1))
+        base += keep
+        window = window[keep:]
+
+
+def _stream_file_range(handle: BinaryIO, start: int, end: int, out: BinaryIO) -> int:
+    """Copy file[start:end] to ``out`` in chunks; returns the bytes copied."""
+    handle.seek(start)
+    remaining = end - start
+    total = 0
+    while remaining > 0:
+        block = handle.read(min(remaining, 1 << 20))
+        if not block:
+            break
+        out.write(block)
+        total += len(block)
+        remaining -= len(block)
+    return total
+
+
+def clean_upload_litter(root: Path, max_age_s: float = 3600.0) -> int:
+    """Remove staging and backup folders that a crashed upload left behind.
+
+    A `.uploading` folder holds a half-arrived session and a `.previous`
+    folder holds the displaced original of an interrupted replacement; both
+    carry a manifest, so the second would even show up in the library as a
+    duplicate. They are only meaningful while an upload is running, so
+    anything older than an hour at startup is litter.
+    """
+    import time
+
+    removed = 0
+    cutoff = time.time() - max_age_s
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return removed
+    for entry in entries:
+        name = entry.name
+        if not entry.is_dir() or not (name.startswith(".") and (name.endswith(".uploading") or name.endswith(".previous"))):
+            continue
+        try:
+            if entry.stat().st_mtime > cutoff:
+                continue
+            shutil.rmtree(entry)
+            removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 def make_server(directory: Path, host: str, port: int, token: str, max_bytes: int = DEFAULT_MAX_BYTES,
                 cert: str = "", key: str = "", quiet: bool = False) -> ThreadingHTTPServer:
     directory.mkdir(parents=True, exist_ok=True)
+    clean_upload_litter(directory)
     handler = type("ConfiguredDashboard", (Dashboard,), {
         "root": directory.resolve(), "token": token, "max_bytes": max_bytes, "quiet": quiet,
     })

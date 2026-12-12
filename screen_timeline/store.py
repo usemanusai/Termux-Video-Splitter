@@ -83,6 +83,10 @@ class Artifact:
     captured_ms: int
     caption: str
     queued_ms: int = 0
+    # The last delivery error this item produced at this destination. The
+    # email sink reads it to remember which recipients refused an item, so a
+    # restart cannot turn a partial refusal into a duplicate mailing.
+    last_error: str = ""
 
     @property
     def path(self) -> Path:
@@ -237,7 +241,7 @@ class Store:
         with self._lock:
             rows = self._db.execute(
                 "SELECT a.id, a.session_id, s.dir, a.kind, a.rel_path, a.bytes, a.sha256, a.captured_ms,"
-                " a.caption, d.queued_ms FROM deliveries d"
+                " a.caption, d.queued_ms, d.last_error FROM deliveries d"
                 " JOIN artifacts a ON a.id=d.artifact_id JOIN sessions s ON s.id=a.session_id"
                 " WHERE d.sink=? AND d.state='pending' AND d.next_attempt_ms<=? AND a.state='ready'"
                 " ORDER BY a.captured_ms, a.id LIMIT ?",
@@ -248,6 +252,7 @@ class Store:
                 id=int(r["id"]), session_id=r["session_id"], session_dir=r["dir"], kind=r["kind"],
                 rel_path=r["rel_path"], bytes=int(r["bytes"]), sha256=r["sha256"],
                 captured_ms=int(r["captured_ms"]), caption=r["caption"], queued_ms=int(r["queued_ms"]),
+                last_error=r["last_error"],
             )
             for r in rows
         ]

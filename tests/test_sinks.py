@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from screen_timeline import receiver
+from screen_timeline.store import Artifact
 from screen_timeline.sinks import (
     EmailSink,
     HttpSink,
@@ -26,7 +27,6 @@ from screen_timeline.sinks import (
     split_ssh_target,
     validate_sink_options,
 )
-from screen_timeline.store import Artifact
 
 TOKEN = "test-token-0123456789abcdef"
 BOT_TOKEN = "123456789:" + "A" * 35
@@ -579,6 +579,91 @@ def test_email_sink_keeps_earlier_group_results_when_a_later_group_fails(tmp_pat
     assert results[fresh.id].retry_after_s == 60
     assert sink._pending[fresh.id] == frozenset({"me@example.com", "other@example.com"})
     assert sink._pending.get(waiting.id) is None
+
+
+def test_email_sink_remembers_refused_recipients_across_a_restart(tmp_path, refusing_smtp_server):
+    """The refusal is stored with the item, so a restart cannot re-mail everyone."""
+    from screen_timeline.store import Store
+
+    port, handler = refusing_smtp_server
+    handler.code = "452 4.2.2 mailbox full"
+    items = make_items(tmp_path, 1)
+    sink = EmailSink({
+        "name": "mail", "type": "email", "smtp_host": "127.0.0.1", "smtp_port": port, "security": "none",
+        "sender": "phone@example.com", "recipients": ["me@example.com", "bad@example.com"], "max_batch_mb": 1,
+    })
+    first = sink.send(items)
+    assert not first[1].ok and not first[1].permanent
+    assert "bad@example.com" in first[1].error
+
+    # The queue recorded the refusal on the item; a new sink (as after a
+    # restart) must pick it up instead of starting from the full list.
+    store = Store(tmp_path / "queue.db")
+    session_dir = items[0].session_dir
+    try:
+        store.create_session("s1", "live", session_dir, 0)
+    except Exception:
+        pass  # the artifact row below reuses the session row
+    artifact_id = store.add_artifact(
+        "s1", "frame", items[0].rel_path, items[0].bytes, items[0].sha256, 0, "", "ready"
+    )
+    store.release([artifact_id], {"frame": ["mail"]})
+    store.mark_retry(artifact_id, "mail", first[1].error, 0)
+    record = store.pending("mail", 10, 10**15)[0]
+    store.close()
+    assert "bad@example.com" in record.last_error
+
+    restarted = EmailSink({
+        "name": "mail", "type": "email", "smtp_host": "127.0.0.1", "smtp_port": port, "security": "none",
+        "sender": "phone@example.com", "recipients": ["me@example.com", "bad@example.com"], "max_batch_mb": 1,
+    })
+    handler.refusing = False
+    handler.messages.clear()
+    retried = restarted.send([record])
+    assert retried[record.id].ok
+    assert handler.messages[0][1] == ["bad@example.com"], "only the refused recipient is mailed after a restart"
+
+
+def test_http_sink_follows_one_redirect(tmp_path):
+    """A moved server is not a permanent failure for every file."""
+    import http.server
+    import threading
+
+    moved = http.server.BaseHTTPRequestHandler
+    hits: list[str] = []
+
+    class Redirect(moved):
+        def do_PUT(self):
+            hits.append(self.path)
+            if self.path.startswith("/moved/"):
+                length = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(length)
+                self.send_response(201)
+                self.end_headers()
+                self.wfile.write(b"ok")
+                return
+            self.send_response(301)
+            self.send_header("Location", "/moved" + self.path)
+            self.end_headers()
+
+    import socket
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Redirect)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        items = make_items(tmp_path, 1)
+        sink = HttpSink({
+            "name": "server", "type": "http", "url": f"http://127.0.0.1:{port}/ingest", "token": "t" * 20,
+        })
+        results = sink.send(items)
+        assert results[1].ok, "the redirect is followed and the file lands"
+        assert hits.count("/moved/ingest/20260101-000000-abcd/frames/f000001.jpg") == 1
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_email_sink_unreachable_server_is_unavailable(tmp_path):

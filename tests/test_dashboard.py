@@ -5,8 +5,10 @@ from __future__ import annotations
 import html as html_module
 import io
 import json
+import os
 import re
 import shutil
+import time
 import urllib.error
 import urllib.request
 import zipfile
@@ -536,6 +538,101 @@ def test_dataset_frame_urls_work_on_this_server(server):
         fetch_status, raw = get(base + frame["url"], raw=True)
         assert fetch_status == 200
         assert raw == (find_session(root, "20260101-090000-aabb").directory / frame["file"]).read_bytes()
+
+
+def test_a_corrupt_manifest_entry_is_a_client_error(server, tmp_path):
+    """A zip whose manifest.json entry itself is broken gets a 422, not a dropped connection."""
+    root, base = server
+    source = record_session(tmp_path / "badmanifest", "20260114-220000-iiii")
+    payload = bytearray(zip_of(source))
+    with zipfile.ZipFile(io.BytesIO(bytes(payload))) as archive:
+        info = archive.getinfo("manifest.json")
+        # ZIP_STORED payload starts right after the 30-byte local header and its name.
+        offset = info.header_offset + 30 + len(info.filename)
+    payload[offset] ^= 0xFF
+
+    request = urllib.request.Request(
+        base + "/upload", data=bytes(payload), method="PUT",
+        headers={"Authorization": f"Bearer {TOKEN}"},
+    )
+    try:
+        urllib.request.urlopen(request, timeout=30)
+        raise AssertionError("a corrupt manifest entry must be refused")
+    except urllib.error.HTTPError as error:
+        assert error.code == 422
+        assert "manifest" in error.read().decode("utf-8")
+    assert find_session(root, "20260114-220000-iiii") is None
+
+
+def test_hostile_bundle_metadata_cannot_crash_the_pages(server):
+    """Strings where numbers or objects belong are coerced, never a 500."""
+    root, base = server
+    session_dir = root / "20260115-230000-jjjj"
+    session_dir.mkdir(parents=True)
+    (session_dir / "manifest.json").write_text(json.dumps({
+        "schema": 1, "session_id": "20260115-230000-jjjj", "source": {"deep": True},
+        "duration_ms": "forever", "complete": "yes", "end_reason": {"a": []},
+        "device": "Pixel", "screen": 1080, "counts": ["not", "a", "dict"],
+        "detection": 7, "resumed_from": 17,
+    }), encoding="utf-8")
+    (session_dir / "timeline.jsonl").write_text("\n".join([
+        json.dumps({"t_ms": "early", "type": "frame", "id": "f000001", "file": "frames/f000001.jpg",
+                    "class": "state", "trigger": "initial", "change_pct": "lots", "dwell_ms": "ages"}),
+        json.dumps({"t_ms": 5, "type": "touch", "gesture": {"x": 1}, "x": "left", "y": None,
+                    "duration_ms": "ages", "effect": []}),
+        json.dumps({"t_ms": {}, "type": "capture_gap", "duration_ms": "long", "reason": 5}),
+        json.dumps({"t_ms": 9, "type": "return", "same_as": 3, "away_ms": "a while"}),
+    ]) + "\n", encoding="utf-8")
+
+    for path in ("/", "/session/20260115-230000-jjjj", "/api/session/20260115-230000-jjjj/skill",
+                 "/api/session/20260115-230000-jjjj/dataset", "/api/sessions"):
+        result = get(base + path)
+        assert result[0] == 200, f"{path} must survive hostile metadata"
+    _status, document = get(base + "/api/session/20260115-230000-jjjj/skill")
+    assert "0 s" in document and "unknown" in document, "hostile fields fall back to safe values"
+
+
+def test_a_large_upload_is_streamed_to_disk(server, tmp_path):
+    """The upload body never sits in memory as one blob."""
+    root, base = server
+    source = record_session(tmp_path / "big", "20260116-000000-kkkk")
+    # Pad the frames so the archive is far larger than any reasonable buffer.
+    frames = sorted((source / "frames").iterdir())
+    for frame in frames:
+        frame.write_bytes(frame.read_bytes() + b"\x00" * (4 * 1024 * 1024))
+    payload = zip_of(source)
+    assert len(payload) > 8 * 1024 * 1024
+
+    request = urllib.request.Request(
+        base + "/upload", data=payload, method="PUT",
+        headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/zip"},
+    )
+    with urllib.request.urlopen(request, timeout=120) as response:
+        result = json.loads(response.read())
+    assert result["ok"] and result["bytes"] == len(payload)
+    session = find_session(root, "20260116-000000-kkkk")
+    assert session is not None
+    stored = (session.directory / "frames" / frames[0].name).read_bytes()
+    assert stored == (source / "frames" / frames[0].name).read_bytes(), "bytes survive the stream"
+
+
+def test_stale_upload_folders_are_cleaned_on_startup(server, tmp_path):
+    root, base = server
+    litter = root / ".20260101-090000-aabb.previous"
+    litter.mkdir()
+    (litter / "manifest.json").write_text('{"session_id": "20260101-090000-aabb"}', encoding="utf-8")
+    old = time.time() - 7200
+    os.utime(litter, (old, old))
+
+    fresh = root / ".20260199-999999-zzzz.uploading"
+    fresh.mkdir()
+
+    from dashboard import clean_upload_litter
+    removed = clean_upload_litter(root)
+
+    assert removed == 1
+    assert not litter.exists(), "an abandoned replacement copy must not linger (or show in the library)"
+    assert fresh.exists(), "an in-flight upload folder is younger than the cutoff and stays"
 
 
 def test_a_browser_style_multipart_upload_lands(server, tmp_path):
