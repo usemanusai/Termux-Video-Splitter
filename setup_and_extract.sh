@@ -60,13 +60,15 @@ screen_timeline() {
 }
 
 toggle_boot_hook() {
-    if python -m screen_timeline boot-status | grep -q "installed"; then
+    # Through the screen_timeline wrapper: it knows where the package lives,
+    # which a bare `python -m` does not after the launcher changed directory.
+    if screen_timeline boot-status | grep -q "installed"; then
         if confirm "Remove the boot hook so recording no longer resumes after a reboot"; then
-            python -m screen_timeline uninstall-boot
+            screen_timeline uninstall-boot
         fi
     else
         if confirm "Install the boot hook so recording resumes after a reboot (needs the Termux:Boot app)"; then
-            python -m screen_timeline install-boot
+            screen_timeline install-boot
         fi
     fi
 }

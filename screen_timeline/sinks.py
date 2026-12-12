@@ -908,7 +908,15 @@ class EmailSink(Sink):
             groups.setdefault(self._pending.get(item.id, frozenset(self.recipients)), []).append(item)
 
         for addresses, group in groups.items():
-            results.update(self._send_group(session_id, group, sorted(addresses), total))
+            try:
+                results.update(self._send_group(session_id, group, sorted(addresses), total))
+            except SinkUnavailable as error:
+                # One group failing must not throw away the verdicts the
+                # groups before it already earned: those items were sent and
+                # must not be mailed to everyone again on the next attempt.
+                for item in group:
+                    self._pending[item.id] = frozenset(addresses)
+                    results[item.id] = Result(False, str(error), retry_after_s=error.retry_after_s)
         return results
 
     def _send_group(self, session_id: str, group: list[Artifact], addresses: list[str], total: int) -> dict[int, Result]:

@@ -159,6 +159,45 @@ def test_an_unsupported_flag_falls_back_to_the_next_variant(fake_device):
     assert "--output-format=h264" in " ".join(plan.argv())
 
 
+def test_the_startup_search_waits_for_a_slow_boot(fake_device, monkeypatch):
+    """Wi-Fi and wireless debugging come up late; the search retries instead of dying."""
+    fake_device()
+    recorder = Recorder(Config())
+    recorder.config.capture.method = "adb"
+    searches: list[int] = []
+    plan = recorder._search_capture()
+
+    def flaky() -> "recorder_module.CapturePlan":
+        searches.append(1)
+        if len(searches) < 3:
+            raise recorder_module.DeviceError("no device yet")
+        return plan
+
+    waits: list[float] = []
+    monkeypatch.setattr(recorder, "_search_capture", flaky)
+    monkeypatch.setattr(recorder._stop, "wait", lambda seconds: waits.append(seconds))
+    monkeypatch.setattr(recorder_module, "STARTUP_RETRY_S", 0.0)
+
+    assert recorder._prepare_device() == plan.device
+    assert len(searches) == 3
+    assert recorder.plan is plan
+
+
+def test_the_startup_search_stops_when_asked_to_stop(fake_device, monkeypatch):
+    fake_device()
+    recorder = Recorder(Config())
+    recorder.config.capture.method = "adb"
+    monkeypatch.setattr(
+        recorder, "_search_capture",
+        lambda: (_ for _ in ()).throw(recorder_module.DeviceError("no device yet")),
+    )
+    monkeypatch.setattr(recorder_module, "STARTUP_RETRY_S", 0.0)
+    recorder.request_stop()
+
+    with pytest.raises(recorder_module.DeviceError):
+        recorder._prepare_device()
+
+
 def test_capture_returns_to_adb_when_it_comes_back(fake_device):
     """The search runs again on every reconnect, so a returning phone is used."""
     world = fake_device()

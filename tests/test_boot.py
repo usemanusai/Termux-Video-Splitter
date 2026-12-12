@@ -68,6 +68,64 @@ def test_a_foreign_boot_script_is_left_alone(home, monkeypatch):
     assert not boot_installed(), "a script the user wrote must not be reported as ours"
 
 
+def test_the_boot_hook_bakes_in_where_the_package_lives(home, monkeypatch):
+    """A fresh boot process cannot import the package without its folder."""
+    monkeypatch.setenv("SCREEN_TIMELINE_BOOT_DIR", str(home / ".termux" / "boot"))
+    script = install_boot()
+    text = script.read_text(encoding="utf-8")
+    assert f'PYTHONPATH="{boot.package_parent()}' in text
+    assert "export PYTHONPATH" in text
+
+
+def test_stop_without_a_running_recorder_still_cancels_the_resume(home, monkeypatch):
+    """A stop after a crash must stand, or the next boot records again."""
+    from screen_timeline import cli
+
+    write_intent(True, "s1")
+    assert cli.cmd_stop(argparse.Namespace(wait=False, force=False)) == 0
+    assert read_intent() == {"recording": False, "session_id": ""}
+
+
+def test_resume_releases_the_wake_lock_when_nothing_records(home, monkeypatch):
+    from screen_timeline import cli
+
+    released: list[bool] = []
+    monkeypatch.setattr(cli, "release_wake_lock", lambda: released.append(True))
+    monkeypatch.setattr(cli, "cmd_flush", lambda args: 0)
+
+    write_intent(False)
+    cli.cmd_resume(argparse.Namespace())
+    assert released == [True], "a delivery-only boot must not keep the phone awake"
+
+
+def test_resume_releases_the_wake_lock_when_the_recorder_fails_to_start(home, monkeypatch):
+    from screen_timeline import cli
+    from screen_timeline.config import Config, save
+
+    save(Config())
+    released: list[bool] = []
+    monkeypatch.setattr(cli, "release_wake_lock", lambda: released.append(True))
+    monkeypatch.setattr(cli, "cmd_start", lambda args: 1)
+    write_intent(True, "s1")
+
+    assert cli.cmd_resume(argparse.Namespace()) == 1
+    assert released == [True]
+
+
+def test_resume_keeps_the_wake_lock_while_a_recording_runs(home, monkeypatch):
+    from screen_timeline import cli
+    from screen_timeline.config import Config, save
+
+    save(Config())
+    released: list[bool] = []
+    monkeypatch.setattr(cli, "release_wake_lock", lambda: released.append(True))
+    monkeypatch.setattr(cli, "cmd_start", lambda args: 0)
+    write_intent(True, "s1")
+
+    assert cli.cmd_resume(argparse.Namespace()) == 0
+    assert released == [], "the recording holds its own lock; the boot lock stays for it"
+
+
 def test_battery_parsing_tolerates_script_chatter():
     assert parse_battery('{"percentage": 42, "status": "DISCHARGING"}') == BatteryState(42, False)
     assert parse_battery('{"percentage": 100, "status": "Full"}') == BatteryState(100, True)

@@ -26,6 +26,7 @@ from typing import Any
 from . import __version__
 from .boot import (
     boot_installed,
+    release_wake_lock,
     boot_script_path,
     install_boot,
     read_intent,
@@ -291,13 +292,13 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def cmd_stop(args: argparse.Namespace) -> int:
+    # A stop is a decision, and it holds even when the recorder already died:
+    # a crash leaves the resume intent standing, so clear it first, every time.
+    write_intent(False)
     holder = DaemonLock.holder_pid()
     if holder is None:
         _say("No recording is running.")
         return EXIT_OK
-    # A stop is a decision: even if the recorder has to be killed below, a
-    # later boot must not start recording again on its own.
-    write_intent(False)
     if holder <= 0:
         _say("A recorder holds the lock but its process id is unknown. Stop it manually.")
         return EXIT_FAILED
@@ -364,10 +365,17 @@ def cmd_resume(args: argparse.Namespace) -> int:
         if not config.storage.resume_on_boot:
             _say("storage.resume_on_boot is off, so only the queued files are delivered.")
             cmd_flush(argparse.Namespace())
+            release_wake_lock()
             return EXIT_OK
-        return cmd_start(argparse.Namespace(foreground=False))
+        started = cmd_start(argparse.Namespace(foreground=False))
+        if started != EXIT_OK:
+            # The recorder did not come up (device not reachable yet, config
+            # broken): the boot hook's wake lock must not outlive the boot.
+            release_wake_lock()
+        return started
     _say("The last run was stopped on purpose. Delivering what is still queued ...")
     cmd_flush(argparse.Namespace())
+    release_wake_lock()
     return EXIT_OK
 
 

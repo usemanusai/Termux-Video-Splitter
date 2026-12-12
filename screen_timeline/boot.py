@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import shutil
+import subprocess
 from pathlib import Path
 
 from .durable import atomic_write_text
@@ -77,6 +78,16 @@ def boot_script_path() -> Path:
     return boot_dir() / BOOT_SCRIPT_NAME
 
 
+def package_parent() -> Path:
+    """The folder that holds the ``screen_timeline`` package.
+
+    The package ships as a loose folder, not installed into site-packages, so
+    a fresh boot process cannot import it without the path it lives in. The
+    hook bakes this path in at install time, when it is known.
+    """
+    return Path(__file__).resolve().parent.parent
+
+
 def boot_script_text() -> str:
     home = Path.home()
     log_path = home / ".local" / "state" / "screen-timeline" / "boot.log"
@@ -85,11 +96,15 @@ def boot_script_text() -> str:
             TERMUX_SHEBANG,
             f"# {BOOT_MARKER}. Resumes recording after a reboot when the",
             "# previous run was still recording. Remove this file to stop that.",
+            f'PYTHONPATH="{package_parent()}${{PYTHONPATH:+:$PYTHONPATH}}"',
+            "export PYTHONPATH",
             "termux-wake-lock 2>/dev/null",
             f"sleep {BOOT_DELAY_S}",
             f'LOG="{log_path}"',
             'mkdir -p "$(dirname "$LOG")"',
             '"$PREFIX/bin/python" -m screen_timeline resume >> "$LOG" 2>&1',
+            # The hook takes the wake lock for the recording that may start;
+            # resume hands it back when nothing ends up recording.
             "",
         ]
     )
@@ -121,6 +136,24 @@ def boot_installed() -> bool:
         return BOOT_MARKER in script.read_text(encoding="utf-8")
     except OSError:
         return False
+
+
+def release_wake_lock() -> None:
+    """Give back the wake lock the boot hook took, when no recording lives on.
+
+    The hook takes the lock before it knows whether a recording will start.
+    Resume calls this on every path that ends without a live recording, so a
+    delivery-only boot does not keep the phone awake for ever.
+    """
+    program = shutil.which("termux-wake-unlock")
+    if program is None:
+        return
+    try:
+        subprocess.run(
+            [program], capture_output=True, timeout=10, stdin=subprocess.DEVNULL, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        log.warning("could not release the wake lock: %s", error)
 
 
 def termux_boot_app_installed() -> bool:

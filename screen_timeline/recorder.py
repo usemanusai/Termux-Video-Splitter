@@ -58,6 +58,12 @@ STALL_LIMIT_S = 60.0
 # slow cadence costs nothing and still stops well before the phone does.
 BATTERY_CHECK_S = 120.0
 
+# A boot needs time before Wi-Fi, wireless debugging and storage answer: the
+# capture search is retried on this cadence instead of giving up at once.
+# Twenty tries spread over about ten minutes cover a slow phone startup.
+STARTUP_RETRY_S = 30.0
+STARTUP_ATTEMPTS = 20
+
 # How long a candidate capture path is watched before it counts as working.
 # A real segment runs for minutes or not at all, so the probe asks for a
 # short one; reusing the segment length would make every probe wait for it.
@@ -237,9 +243,27 @@ class Recorder:
                 os.kill(os.getpid(), signal.SIGKILL)
 
     def _prepare_device(self) -> dict[str, Any]:
-        """Find a way to capture this screen, trying every path there is."""
-        plan = self._search_capture()
-        self.plan = plan
+        """Find a way to capture this screen, trying every path there is.
+
+        A search that fails right after a boot is retried: Wi-Fi and wireless
+        debugging often come up long after the boot hook has run. The retry
+        gives up only when the stop was requested or the budget is spent.
+        """
+        for attempt in range(1, STARTUP_ATTEMPTS + 1):
+            try:
+                plan = self._search_capture()
+            except DeviceError as error:
+                if self._stop.is_set():
+                    raise
+                log.warning(
+                    "capture search %d/%d failed: %s", attempt, STARTUP_ATTEMPTS, " ".join(str(error).split())
+                )
+                if attempt == STARTUP_ATTEMPTS:
+                    raise
+                self._stop.wait(STARTUP_RETRY_S)
+                continue
+            self.plan = plan
+            break
         self.shell = plan.shell
         if plan.shell is not None:
             restore_touch_indicator(plan.shell)

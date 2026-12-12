@@ -548,13 +548,47 @@ def test_email_sink_split_batches_go_to_their_own_recipients(tmp_path, refusing_
     assert handler.messages[-1][1] == ["bad@example.com"]
 
 
+def test_email_sink_keeps_earlier_group_results_when_a_later_group_fails(tmp_path, smtp_server, monkeypatch):
+    """A group that failed must not unsend the groups that succeeded before it."""
+    port, handler = smtp_server
+    items = make_items(tmp_path, 2)
+    waiting, fresh = items
+    sink = EmailSink({
+        "name": "mail", "type": "email", "smtp_host": "127.0.0.1", "smtp_port": port, "security": "none",
+        "sender": "phone@example.com", "recipients": ["me@example.com", "other@example.com"], "max_batch_mb": 1,
+    })
+    # One message went out before and one recipient refused it temporarily, so
+    # that item waits for that address alone while the next one is brand new.
+    sink._pending[waiting.id] = frozenset({"other@example.com"})
+    real_connect = sink._connect
+    calls: list[int] = []
+
+    def flaky_connect():
+        calls.append(1)
+        if len(calls) == 2:
+            from screen_timeline.sinks import SinkUnavailable
+            raise SinkUnavailable("cannot reach the mail server: connection dropped", retry_after_s=60)
+        return real_connect()
+
+    monkeypatch.setattr(sink, "_connect", flaky_connect)
+
+    results = sink.send(items)
+
+    assert results[waiting.id].ok, "the group that finished first keeps its delivery"
+    assert not results[fresh.id].ok
+    assert results[fresh.id].retry_after_s == 60
+    assert sink._pending[fresh.id] == frozenset({"me@example.com", "other@example.com"})
+    assert sink._pending.get(waiting.id) is None
+
+
 def test_email_sink_unreachable_server_is_unavailable(tmp_path):
+    """An unreachable server is a retry, and the connectivity check still fails."""
     sink = EmailSink({
         "name": "mail", "type": "email", "smtp_host": "127.0.0.1", "smtp_port": 9, "security": "none",
         "sender": "phone@example.com", "recipients": ["me@example.com"],
     })
-    with pytest.raises(SinkUnavailable):
-        sink.send(make_items(tmp_path, 1))
+    results = sink.send(make_items(tmp_path, 1))
+    assert not results[1].ok and not results[1].permanent and results[1].retry_after_s == 60
     with pytest.raises(SinkError):
         sink.check()
 
