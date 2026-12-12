@@ -52,6 +52,11 @@ log = logging.getLogger("screen_timeline.recorder")
 # on a genuine stall.
 STALL_LIMIT_S = 60.0
 
+# How long a candidate capture path is watched before it counts as working.
+# A real segment runs for minutes or not at all, so the probe asks for a
+# short one; reusing the segment length would make every probe wait for it.
+PROBE_SECONDS = 3
+
 
 @dataclass
 class CapturePlan:
@@ -63,6 +68,9 @@ class CapturePlan:
     rotate_after: float | None
     device: dict[str, Any]
     probe: bool = True
+    # The same command with a time limit short enough to try, so a working
+    # path returns instead of recording for the whole segment.
+    preview: Callable[[], list[str]] | None = None
 
 
 def _wake_lock(acquire: bool) -> None:
@@ -283,9 +291,16 @@ class Recorder:
             limit_s = 0 if unlimited else capture.segment_seconds
             rotate_after = None if unlimited else capture.segment_seconds - capture.overlap_ms / 1000.0
             device = {"model": facts.model, "release": facts.release, "sdk": facts.sdk, "screen": facts.screen}
-            for command in capture_command_variants(capture, limit_s):
+            variants = capture_command_variants(capture, limit_s)
+            previews = capture_command_variants(capture, PROBE_SECONDS)
+            for command, preview in zip(variants, previews):
                 yield CapturePlan(
-                    method, shell, lambda command=command: shell.argv(command, binary=True), rotate_after, device
+                    method,
+                    shell,
+                    lambda command=command: shell.argv(command, binary=True),
+                    rotate_after,
+                    device,
+                    preview=lambda preview=preview: shell.argv(preview, binary=True),
                 )
 
     def _shell_for(self, method: str) -> DeviceShell | None:
@@ -308,10 +323,9 @@ class Recorder:
     def _probe_plan(self, plan: CapturePlan) -> str:
         """Run the planned capture briefly; empty result means it works."""
         try:
-            argv = plan.argv()
+            argv = (plan.preview or plan.argv)()
         except DeviceError as error:
             return f"{plan.method}: {error}"
-        seconds = max(2.0, min(3.0, self.config.capture.segment_seconds))
         try:
             process = subprocess.Popen(
                 argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
@@ -319,7 +333,7 @@ class Recorder:
         except OSError as error:
             return f"{plan.method}: cannot start the capture command ({error})"
         try:
-            _, stderr = process.communicate(timeout=seconds + 6.0)
+            _, stderr = process.communicate(timeout=PROBE_SECONDS + 5.0)
         except subprocess.TimeoutExpired:
             process.kill()
             process.communicate()
@@ -356,8 +370,14 @@ class Recorder:
 
     def _restart_touch_reader(self, previous: CapturePlan | None, plan: CapturePlan) -> None:
         """Keep getevent on the same device the frames now come from."""
+        if not self.config.capture.log_touch_events or plan.shell is None:
+            return
         touch = self.touch
-        if touch is None or plan.shell is None:
+        if touch is None:
+            # A session that started on a configured command has no touch
+            # reader yet; the device it just found is worth logging.
+            self.touch = TouchLogger(plan.shell, self._on_touch)
+            self.touch.start()
             return
         old = previous.shell if previous is not None else None
         if old is not None and (old.method, old.serial) == (plan.shell.method, plan.shell.serial):

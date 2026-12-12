@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
+import time
 from pathlib import Path
 
 PROBE_WORD = "screen-timeline-probe"
@@ -42,6 +44,17 @@ def _remember_connected(address: str) -> None:
 def _log(message: str) -> None:
     with (_folder() / "log").open("a", encoding="utf-8") as handle:
         handle.write(message + "\n")
+
+
+def _time_limit(command: str) -> int:
+    match = re.search(r"--time-limit[= ]([0-9]+)", command)
+    return int(match.group(1)) if match else 180
+
+
+def _sleep_forever() -> None:
+    """Stay alive until the caller kills us, like an unbounded recording."""
+    while True:
+        time.sleep(0.05)
 
 
 def _props() -> dict[str, str]:
@@ -128,6 +141,12 @@ def run_command(command: str) -> int:
         if refused:
             print(f"Unknown option: {refused[0]}", file=sys.stderr)
             return 1
+        limit = _time_limit(command)
+        if limit == 0 or limit > 30:
+            # A real screenrecord with no short limit keeps recording until it
+            # is killed, which is exactly what a probe must not wait for.
+            _sleep_forever()
+        time.sleep(min(limit, 0.3))
         print(PROBE_WORD)
         return 0
     print(PROBE_WORD)
