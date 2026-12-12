@@ -120,6 +120,32 @@ def test_capture_plan_is_taken_from_the_device_and_its_flags(fake_device, monkey
     assert "--size 1080x2400" in " ".join(plan.argv())
 
 
+def test_the_capture_probe_asks_for_a_short_segment(fake_device):
+    """A probe must not wait for the full segment length to come back."""
+    fake_device()
+    recorder = Recorder(Config())
+    recorder.config.capture.method = "adb"
+
+    plan = recorder._search_capture()
+
+    assert "--time-limit 170" in " ".join(plan.argv())
+    assert plan.preview is not None
+    assert "--time-limit 3" in " ".join(plan.preview())
+
+
+def test_capture_starts_on_android_14_where_segments_are_unlimited(fake_device):
+    """SDK 34 has no usable time limit, so the probe needs its own."""
+    fake_device(**{"ro.build.version.sdk": 34})
+    recorder = Recorder(Config())
+    recorder.config.capture.method = "adb"
+
+    plan = recorder._search_capture()
+
+    assert plan.method == "adb"
+    assert "--time-limit 0" in " ".join(plan.argv())
+    assert plan.rotate_after is None
+
+
 def test_an_unsupported_flag_falls_back_to_the_next_variant(fake_device):
     """A build that dislikes --size must still start capturing."""
     fake_device().rejects("--size")
@@ -131,6 +157,45 @@ def test_an_unsupported_flag_falls_back_to_the_next_variant(fake_device):
 
     assert "--size" not in " ".join(plan.argv())
     assert "--output-format=h264" in " ".join(plan.argv())
+
+
+def test_the_startup_search_waits_for_a_slow_boot(fake_device, monkeypatch):
+    """Wi-Fi and wireless debugging come up late; the search retries instead of dying."""
+    fake_device()
+    recorder = Recorder(Config())
+    recorder.config.capture.method = "adb"
+    searches: list[int] = []
+    plan = recorder._search_capture()
+
+    def flaky() -> "recorder_module.CapturePlan":
+        searches.append(1)
+        if len(searches) < 3:
+            raise recorder_module.DeviceError("no device yet")
+        return plan
+
+    waits: list[float] = []
+    monkeypatch.setattr(recorder, "_search_capture", flaky)
+    monkeypatch.setattr(recorder._stop, "wait", lambda seconds: waits.append(seconds))
+    monkeypatch.setattr(recorder_module, "STARTUP_RETRY_S", 0.0)
+
+    assert recorder._prepare_device() == plan.device
+    assert len(searches) == 3
+    assert recorder.plan is plan
+
+
+def test_the_startup_search_stops_when_asked_to_stop(fake_device, monkeypatch):
+    fake_device()
+    recorder = Recorder(Config())
+    recorder.config.capture.method = "adb"
+    monkeypatch.setattr(
+        recorder, "_search_capture",
+        lambda: (_ for _ in ()).throw(recorder_module.DeviceError("no device yet")),
+    )
+    monkeypatch.setattr(recorder_module, "STARTUP_RETRY_S", 0.0)
+    recorder.request_stop()
+
+    with pytest.raises(recorder_module.DeviceError):
+        recorder._prepare_device()
 
 
 def test_capture_returns_to_adb_when_it_comes_back(fake_device):

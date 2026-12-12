@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from . import BUNDLE_SCHEMA, __version__
+from .durable import atomic_write_text, fsync_directory
 from .detector import STATE_TRIGGERS
 
 JOURNAL_NAME = ".journal.jsonl"
@@ -55,13 +56,19 @@ def duration_label(ms: int) -> str:
 
 
 class Journal:
-    """Append-only event log, flushed after every event."""
+    """Append-only event log, flushed and fsynced after every event.
+
+    The journal is the only record of what happened, so a battery that dies
+    between two events may lose the one being written but nothing before it:
+    every completed line is on the storage before the next frame is taken.
+    """
 
     def __init__(self, session_dir: Path):
         self.path = session_dir / JOURNAL_NAME
         session_dir.mkdir(parents=True, exist_ok=True)
         self._handle = open(self.path, "a", encoding="utf-8")
         self._lock = threading.Lock()
+        fsync_directory(session_dir)
 
     def write(self, event_type: str, ts_ms: int, **fields: Any) -> None:
         record = {"ts": int(ts_ms), "type": event_type, **fields}
@@ -69,6 +76,7 @@ class Journal:
         with self._lock:
             self._handle.write(line)
             self._handle.flush()
+            self.sync()
 
     def sync(self) -> None:
         try:
@@ -119,6 +127,7 @@ def build_timeline(journal: list[dict[str, Any]], tap_effect_ms: int) -> tuple[d
         raise ValueError("the journal has no session start")
     origin = int(start["ts"])
     live = start.get("source") == "live"
+    resumed_from = start.get("resumed_from")
     end = next((e for e in reversed(journal) if e["type"] == "session_end"), None)
     last_ts = max(int(e["ts"]) for e in journal)
     end_ts = int(end["ts"]) if end else last_ts
@@ -272,6 +281,13 @@ def build_timeline(journal: list[dict[str, Any]], tap_effect_ms: int) -> tuple[d
             record.update({"duration_ms": ts - int(event["start"]), "frames_not_stored": int(event.get("suppressed", 0))})
             counts["storage_pauses"] += 1
             records.append((int(event["start"]), order, record))
+        elif kind == "battery_stop":
+            # The recorder shut itself down before the phone could die; the
+            # bundle says so instead of ending without an explanation.
+            record = base(ts, "battery_stop")
+            record.update({"percent": event.get("percent")})
+            counts["battery_stops"] = counts.get("battery_stops", 0) + 1
+            records.append((ts, order, record))
 
     records.sort(key=lambda entry: (entry[0], entry[1]))
     timeline = [record for _, _, record in records]
@@ -295,6 +311,10 @@ def build_timeline(journal: list[dict[str, Any]], tap_effect_ms: int) -> tuple[d
         "image_format": start.get("image_format", "jpg"),
         "files": {"readme": "README.md", "timeline": "timeline.jsonl", "summary": "TIMELINE.md", "frames": "frames/"},
     }
+    if resumed_from:
+        # The session that this one continues after an interruption, so a
+        # reader can follow the whole story across a reboot.
+        summary["resumed_from"] = str(resumed_from)
     if live:
         summary["started_at"] = iso_time(origin)
         summary["ended_at"] = iso_time(end_ts)
@@ -535,11 +555,7 @@ def write_bundle_docs(session_dir: Path, tap_effect_ms: int) -> tuple[dict[str, 
     }
     written: list[Path] = []
     for name, content in outputs.items():
-        target = session_dir / name
-        partial = session_dir / f".{name}.partial"
-        partial.write_text(content, encoding="utf-8")
-        os.replace(partial, target)
-        written.append(target)
+        written.append(atomic_write_text(session_dir / name, content))
     return summary, written
 
 

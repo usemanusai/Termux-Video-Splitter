@@ -90,6 +90,35 @@ debugging port, a restarted daemon or an Android update that dropped a flag reso
 lands on a different serial or falls back to root, the running session and the touch reader follow it, and
 the working serial is remembered for the next start. Nothing has to be configured twice.
 
+## Surviving power loss and reboots
+
+A recording survives the phone dying. Nothing is trusted to luck; every step either reached the storage or
+did not happen:
+
+- Every journal event is fsynced the moment it is written, so a battery that dies mid-recording may lose the
+  event being written but nothing before it. A torn last line is recognised and skipped on read.
+- Frames are written to a temporary file, fsynced, then renamed into place, and the directory entry is
+  flushed too. There is never a half-written screenshot.
+- The delivery queue is SQLite in WAL mode with `synchronous=FULL`: a delivery confirmed to a destination is
+  still confirmed after a power cut, so a confirmed file is the only kind the local cleanup will ever delete.
+- The bundle documents and the status file are written the same atomic way.
+
+Recovery happens on the next start, automatically: sessions a previous run left open are finalised with the
+end reason `interrupted`, their bundles are written and queued for every destination, and held frames are
+released. Nothing has to be done by hand.
+
+Recording itself resumes. While recording, the recorder keeps a small intent file that only a clean stop
+clears, so a crash, a watchdog kill or a dead battery all leave "was recording" standing. The menu entry
+**Resume after reboot** installs a hook for the Termux:Boot app (F-Droid) that runs on every boot: it takes
+the wake lock, delivers what the interrupted session still owed, and starts a new recording whose bundle
+records `resumed_from` — the session it continues. Turn it off with `storage.resume_on_boot: false` or by
+removing the hook with `python -m screen_timeline uninstall-boot`.
+
+A battery that drains while recording is stopped cleanly before the phone dies: when `termux-battery-status`
+reports the configured percentage (default 5, `capture.battery_stop_percent`) while discharging, the
+recorder writes a `battery_stop` event into the timeline, finishes the session with that reason, and starts
+delivering while there is still power to do it.
+
 ## The bundle
 
 Each session folder is complete on its own and never mentions the recording it came from:
@@ -121,5 +150,5 @@ python -m pytest tests
 
 The suite covers change detection and noise classification, the capture stream, all destinations, the
 delivery queue, the bundle, configuration, the recorder's watchdog, ADB discovery against a scripted adb
-client, and a full live recording driven through the real daemon with a scripted H.264 stream standing in for
-the phone.
+client, recovery after power loss and reboot, and a full live recording driven through the real daemon with a
+scripted H.264 stream standing in for the phone.

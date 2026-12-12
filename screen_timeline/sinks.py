@@ -823,13 +823,14 @@ class EmailSink(Sink):
         self.min_batch_age_s = float(self.options["flush_interval_s"])
         self._limit_bytes = int(self.options["max_batch_mb"]) * 1024 * 1024
         self._part = 0
-        # Recipients that refused a batch temporarily. They are the only ones
-        # a retry goes to, so nobody receives the same files twice.
-        self._pending_recipients: list[str] | None = None
+        # Per item, the recipients that have not confirmed that item yet.
+        # A retry goes only to those addresses, so nobody receives the same
+        # files twice, and items queued later still reach everyone.
+        self._pending: dict[int, frozenset[str]] = {}
 
     @property
     def recipients(self) -> list[str]:
-        return self._pending_recipients or list(self.options["recipients"])
+        return list(self.options["recipients"])
 
     @classmethod
     def validate(cls, options: dict[str, Any]) -> list[str]:
@@ -899,15 +900,37 @@ class EmailSink(Sink):
 
         session_id = chosen[0].session_id
         chosen = [item for item in chosen if item.session_id == session_id]
+        # Items an earlier batch left waiting go to the addresses that refused
+        # them; everything else goes to every configured recipient. Items with
+        # different recipient sets cannot share one message.
+        groups: dict[frozenset[str], list[Artifact]] = {}
+        for item in chosen:
+            groups.setdefault(self._pending.get(item.id, frozenset(self.recipients)), []).append(item)
+
+        for addresses, group in groups.items():
+            try:
+                results.update(self._send_group(session_id, group, sorted(addresses), total))
+            except SinkUnavailable as error:
+                # One group failing must not throw away the verdicts the
+                # groups before it already earned: those items were sent and
+                # must not be mailed to everyone again on the next attempt.
+                for item in group:
+                    self._pending[item.id] = frozenset(addresses)
+                    results[item.id] = Result(False, str(error), retry_after_s=error.retry_after_s)
+        return results
+
+    def _send_group(self, session_id: str, group: list[Artifact], addresses: list[str], total: int) -> dict[int, Result]:
+        """One message to one recipient set, with the group's verdicts."""
+        results: dict[int, Result] = {}
         self._part += 1
         message = EmailMessage()
         message["From"] = self.options["sender"]
-        message["To"] = ", ".join(self.recipients)
-        message["Subject"] = f"{self.options['subject_prefix']} {session_id} part {self._part} ({len(chosen)} files)"
-        lines = [f"Session {session_id}", f"{len(chosen)} attached files:", ""]
-        lines += [f"{item.rel_path}  {item.caption}" for item in chosen]
+        message["To"] = ", ".join(addresses)
+        message["Subject"] = f"{self.options['subject_prefix']} {session_id} part {self._part} ({len(group)} files)"
+        lines = [f"Session {session_id}", f"{len(group)} attached files:", ""]
+        lines += [f"{item.rel_path}  {item.caption}" for item in group]
         message.set_content("\n".join(lines) + "\n")
-        for item in chosen:
+        for item in group:
             content_type = mimetypes.guess_type(item.rel_path)[0] or "application/octet-stream"
             maintype, _, subtype = content_type.partition("/")
             message.add_attachment(
@@ -922,17 +945,22 @@ class EmailSink(Sink):
             # so it has to be checked rather than caught.
             refused = client.send_message(message)
         except smtplib.SMTPRecipientsRefused as error:
+            # Nothing reached anyone: every address refused this message.
+            for item in group:
+                self._pending[item.id] = frozenset(addresses)
             raise SinkUnavailable(f"recipients refused: {list(error.recipients)}", retry_after_s=600) from None
         except smtplib.SMTPSenderRefused as error:
+            for item in group:
+                self._pending[item.id] = frozenset(addresses)
             raise SinkUnavailable(f"sender refused ({error.smtp_code})", retry_after_s=600) from None
         except smtplib.SMTPResponseException as error:
-            if error.smtp_code in (552, 523, 554) and len(chosen) > 1:
+            if error.smtp_code in (552, 523, 554) and len(group) > 1:
                 # The server enforces a smaller message size than configured.
                 self._limit_bytes = max(1024 * 1024, total // 2)
                 return results
-            permanent = 500 <= error.smtp_code < 600 and len(chosen) == 1
+            permanent = 500 <= error.smtp_code < 600 and len(group) == 1
             detail = f"SMTP {error.smtp_code}"
-            return {**results, **{item.id: Result(False, detail, permanent=permanent) for item in chosen}}
+            return {item.id: Result(False, detail, permanent=permanent) for item in group}
         except (smtplib.SMTPException, OSError) as error:
             raise SinkUnavailable(f"sending failed: {error}", retry_after_s=60) from None
         finally:
@@ -941,23 +969,22 @@ class EmailSink(Sink):
             except (smtplib.SMTPException, OSError):
                 pass
         if refused:
-            # Some recipients took the message and rejected the rest. A retry
-            # then goes only to those that refused, so the ones that already
-            # accepted never receive the same attachments twice.
+            # The recipients that took the message have their copy; only they
+            # are dropped from the next attempt for these items.
             detail = "mail server refused " + ", ".join(sorted(refused))
             retry = any(code // 100 == 4 for code, _ in refused.values())
-            self._pending_recipients = sorted(refused) if retry else None
-            return {
-                **results,
-                **{
-                    item.id: Result(
-                        False, detail, permanent=not retry, retry_after_s=600 if retry else None
-                    )
-                    for item in chosen
-                },
-            }
-        self._pending_recipients = None
-        for item in chosen:
+            waiting = frozenset(refused)
+            for item in group:
+                if retry:
+                    self._pending[item.id] = waiting
+                else:
+                    self._pending.pop(item.id, None)
+                results[item.id] = Result(
+                    False, detail, permanent=not retry, retry_after_s=600 if retry else None
+                )
+            return results
+        for item in group:
+            self._pending.pop(item.id, None)
             results[item.id] = Result(True)
         return results
 

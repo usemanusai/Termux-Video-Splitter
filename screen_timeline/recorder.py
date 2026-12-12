@@ -27,6 +27,8 @@ from .android import (
     capture_command_variants,
     find_device,
 )
+from .battery import read_battery, should_stop
+from .boot import write_intent
 from .capture import NO_FRAME, CaptureError, FileCapture, FrameQueue, LiveCapture
 from .config import Config, state_dir
 from .daemon import QUEUE_NAME, TOUCH_MARKER, write_status
@@ -52,6 +54,21 @@ log = logging.getLogger("screen_timeline.recorder")
 # on a genuine stall.
 STALL_LIMIT_S = 60.0
 
+# How often the battery is checked. A discharge from 100 % takes hours, so a
+# slow cadence costs nothing and still stops well before the phone does.
+BATTERY_CHECK_S = 120.0
+
+# A boot needs time before Wi-Fi, wireless debugging and storage answer: the
+# capture search is retried on this cadence instead of giving up at once.
+# Twenty tries spread over about ten minutes cover a slow phone startup.
+STARTUP_RETRY_S = 30.0
+STARTUP_ATTEMPTS = 20
+
+# How long a candidate capture path is watched before it counts as working.
+# A real segment runs for minutes or not at all, so the probe asks for a
+# short one; reusing the segment length would make every probe wait for it.
+PROBE_SECONDS = 3
+
 
 @dataclass
 class CapturePlan:
@@ -63,6 +80,9 @@ class CapturePlan:
     rotate_after: float | None
     device: dict[str, Any]
     probe: bool = True
+    # The same command with a time limit short enough to try, so a working
+    # path returns instead of recording for the whole segment.
+    preview: Callable[[], list[str]] | None = None
 
 
 def _wake_lock(acquire: bool) -> None:
@@ -115,6 +135,8 @@ class Recorder:
         self.plan: CapturePlan | None = None
         self.summary: dict[str, Any] | None = None
         self.recovered: list[str] = []
+        self.resumed_from: str = ""
+        self._stop_reason = ""
         self._started_ms = now_ms()
         self._watchdog = threading.Thread(target=self._watch, name="watchdog", daemon=True)
         self._watchdog_stop = threading.Event()
@@ -221,9 +243,27 @@ class Recorder:
                 os.kill(os.getpid(), signal.SIGKILL)
 
     def _prepare_device(self) -> dict[str, Any]:
-        """Find a way to capture this screen, trying every path there is."""
-        plan = self._search_capture()
-        self.plan = plan
+        """Find a way to capture this screen, trying every path there is.
+
+        A search that fails right after a boot is retried: Wi-Fi and wireless
+        debugging often come up long after the boot hook has run. The retry
+        gives up only when the stop was requested or the budget is spent.
+        """
+        for attempt in range(1, STARTUP_ATTEMPTS + 1):
+            try:
+                plan = self._search_capture()
+            except DeviceError as error:
+                if self._stop.is_set():
+                    raise
+                log.warning(
+                    "capture search %d/%d failed: %s", attempt, STARTUP_ATTEMPTS, " ".join(str(error).split())
+                )
+                if attempt == STARTUP_ATTEMPTS:
+                    raise
+                self._stop.wait(STARTUP_RETRY_S)
+                continue
+            self.plan = plan
+            break
         self.shell = plan.shell
         if plan.shell is not None:
             restore_touch_indicator(plan.shell)
@@ -283,9 +323,16 @@ class Recorder:
             limit_s = 0 if unlimited else capture.segment_seconds
             rotate_after = None if unlimited else capture.segment_seconds - capture.overlap_ms / 1000.0
             device = {"model": facts.model, "release": facts.release, "sdk": facts.sdk, "screen": facts.screen}
-            for command in capture_command_variants(capture, limit_s):
+            variants = capture_command_variants(capture, limit_s)
+            previews = capture_command_variants(capture, PROBE_SECONDS)
+            for command, preview in zip(variants, previews):
                 yield CapturePlan(
-                    method, shell, lambda command=command: shell.argv(command, binary=True), rotate_after, device
+                    method,
+                    shell,
+                    lambda command=command: shell.argv(command, binary=True),
+                    rotate_after,
+                    device,
+                    preview=lambda preview=preview: shell.argv(preview, binary=True),
                 )
 
     def _shell_for(self, method: str) -> DeviceShell | None:
@@ -308,10 +355,9 @@ class Recorder:
     def _probe_plan(self, plan: CapturePlan) -> str:
         """Run the planned capture briefly; empty result means it works."""
         try:
-            argv = plan.argv()
+            argv = (plan.preview or plan.argv)()
         except DeviceError as error:
             return f"{plan.method}: {error}"
-        seconds = max(2.0, min(3.0, self.config.capture.segment_seconds))
         try:
             process = subprocess.Popen(
                 argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE
@@ -319,7 +365,7 @@ class Recorder:
         except OSError as error:
             return f"{plan.method}: cannot start the capture command ({error})"
         try:
-            _, stderr = process.communicate(timeout=seconds + 6.0)
+            _, stderr = process.communicate(timeout=PROBE_SECONDS + 5.0)
         except subprocess.TimeoutExpired:
             process.kill()
             process.communicate()
@@ -356,8 +402,14 @@ class Recorder:
 
     def _restart_touch_reader(self, previous: CapturePlan | None, plan: CapturePlan) -> None:
         """Keep getevent on the same device the frames now come from."""
+        if not self.config.capture.log_touch_events or plan.shell is None:
+            return
         touch = self.touch
-        if touch is None or plan.shell is None:
+        if touch is None:
+            # A session that started on a configured command has no touch
+            # reader yet; the device it just found is worth logging.
+            self.touch = TouchLogger(plan.shell, self._on_touch)
+            self.touch.start()
             return
         old = previous.shell if previous is not None else None
         if old is not None and (old.method, old.serial) == (plan.shell.method, plan.shell.serial):
@@ -390,7 +442,13 @@ class Recorder:
             if discarded:
                 log.warning("discarded %d queued deliveries for destinations that no longer exist", discarded)
             self.housekeeper = Housekeeper(self.config, self.store)
-            self.recovered = recover_sessions(self.config, self.store, self.delivery)
+            recovered = recover_sessions(self.config, self.store, self.delivery)
+            self.recovered = [session_id for session_id, _source in recovered]
+            # Continue the story: a live session that a reboot interrupted is
+            # the one this new recording follows on from.
+            self.resumed_from = next(
+                (session_id for session_id, source in reversed(recovered) if source == "live"), ""
+            )
             self.delivery.start()
             self._watchdog.start()
             if self.drain_only:
@@ -423,13 +481,20 @@ class Recorder:
         if wants_touch:
             self.touch = TouchLogger(self.shell, self._on_touch)
             self.touch.start()
-        self.session.begin(device=device or None, touch_log="available" if wants_touch else "unavailable")
+        facts: dict[str, Any] = {"touch_log": "available" if wants_touch else "unavailable"}
+        if self.resumed_from:
+            facts["resumed_from"] = self.resumed_from
+        self.session.begin(device=device or None, **facts)
+        # Written after the session exists: from here on, a dead battery or a
+        # reboot must lead to recording again, not to a silent stop.
+        write_intent(True, self.session.session_id)
         self.capture.start()
         self.phase = "recording"
         log.info("recording session %s", self.session.session_id)
 
         session, capture = self.session, self.capture
         applied_level = LEVEL_OK
+        next_battery_check = time.monotonic() + BATTERY_CHECK_S
         while not self._stop.is_set():
             self._heartbeat = time.monotonic()
             item = frames.get(0.05)
@@ -446,6 +511,17 @@ class Recorder:
             if self._storage_level != applied_level:
                 applied_level = self._storage_level
                 session.set_storage_level(applied_level, stamp)
+            if time.monotonic() >= next_battery_check:
+                next_battery_check = time.monotonic() + BATTERY_CHECK_S
+                state = read_battery()
+                if should_stop(state, capture_config.battery_stop_percent):
+                    log.warning(
+                        "battery at %d%% and discharging: stopping cleanly so the bundle is written",
+                        state.percent if state else -1,
+                    )
+                    session.journal.write("battery_stop", now_ms(), percent=state.percent if state else None)
+                    self._stop_reason = "battery low"
+                    self._stop.set()
 
         self.phase = "finalizing"
         log.info("stopping capture")
@@ -463,7 +539,8 @@ class Recorder:
             self.touch.stop()
             if self.touch.state == "unavailable":
                 log.warning("touch events were not available on this device")
-        self.summary = session.finish(now_ms(), "stopped")
+        self.summary = session.finish(now_ms(), self._stop_reason or "stopped")
+        write_intent(False)
         if self.shell is not None:
             self.shell.stop_screenrecord()
             restore_touch_indicator(self.shell)

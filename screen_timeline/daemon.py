@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import state_dir
+from .durable import atomic_write_text
 
 STATUS_NAME = "status.json"
 LOCK_NAME = "daemon.lock"
@@ -82,11 +83,7 @@ def read_status() -> dict[str, Any] | None:
 
 
 def write_status(status: dict[str, Any]) -> None:
-    directory = state_dir()
-    directory.mkdir(parents=True, exist_ok=True)
-    partial = directory / f".{STATUS_NAME}.{os.getpid()}.partial"
-    partial.write_text(json.dumps(status, indent=1), encoding="utf-8")
-    os.replace(partial, directory / STATUS_NAME)
+    atomic_write_text(state_dir() / STATUS_NAME, json.dumps(status, indent=1))
 
 
 def clear_status() -> None:
