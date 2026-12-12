@@ -24,6 +24,15 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .boot import (
+    boot_installed,
+    boot_script_path,
+    install_boot,
+    read_intent,
+    termux_boot_app_installed,
+    uninstall_boot,
+    write_intent,
+)
 from .config import Config, ConfigError, config_path, load, state_dir
 from .daemon import LOG_NAME, QUEUE_NAME, STATUS_NAME, AlreadyRunning, DaemonLock, read_status
 from .recorder import Recorder, import_video
@@ -286,6 +295,9 @@ def cmd_stop(args: argparse.Namespace) -> int:
     if holder is None:
         _say("No recording is running.")
         return EXIT_OK
+    # A stop is a decision: even if the recorder has to be killed below, a
+    # later boot must not start recording again on its own.
+    write_intent(False)
     if holder <= 0:
         _say("A recorder holds the lock but its process id is unknown. Stop it manually.")
         return EXIT_FAILED
@@ -330,6 +342,70 @@ def cmd_stop(args: argparse.Namespace) -> int:
     elif pending:
         _say(f"{pending} files could not be delivered yet. They are sent on the next start, or with: flush")
     _print_queue(status)
+    return EXIT_OK
+
+
+def cmd_resume(args: argparse.Namespace) -> int:
+    """Recover what a previous run owed and record again if it was recording.
+
+    Run by the boot hook after a reboot. A phone that lost power in the
+    middle of a recording comes back recording; one that was stopped on
+    purpose only delivers what is still queued.
+    """
+    holder = DaemonLock.holder_pid()
+    if holder is not None:
+        _say("A recording is already running.")
+        return EXIT_OK
+    intent = read_intent()
+    if intent.get("recording"):
+        previous = intent.get("session_id") or "an earlier session"
+        _say(f"The phone went down during {previous}. Recovering it and recording again ...")
+        config = _load_config()
+        if not config.storage.resume_on_boot:
+            _say("storage.resume_on_boot is off, so only the queued files are delivered.")
+            cmd_flush(argparse.Namespace())
+            return EXIT_OK
+        return cmd_start(argparse.Namespace(foreground=False))
+    _say("The last run was stopped on purpose. Delivering what is still queued ...")
+    cmd_flush(argparse.Namespace())
+    return EXIT_OK
+
+
+def cmd_install_boot(args: argparse.Namespace) -> int:
+    """Install (or refresh) the boot hook that resumes recording after a reboot."""
+    script = install_boot()
+    _say(f"Boot hook installed: {script}")
+    if not termux_boot_app_installed():
+        _say(
+            "The Termux:Boot app is not installed. Install it (F-Droid or Play Store, same source as "
+            "Termux), open it once, and the hook runs at every boot."
+        )
+    else:
+        _say("Termux:Boot is installed; the hook runs at every boot.")
+    _say("Remove the file, or turn off storage.resume_on_boot, to stop resuming.")
+    return EXIT_OK
+
+
+def cmd_boot_status(args: argparse.Namespace) -> int:
+    """One line the menu can grep: whether the boot hook is present."""
+    if boot_installed():
+        _say(f"Boot hook: installed at {boot_script_path()}")
+    else:
+        _say("Boot hook: not present")
+    _say("Termux:Boot app: " + ("found" if termux_boot_app_installed() else "missing"))
+    intent = read_intent()
+    _say(
+        "Last run: " + ("was recording" if intent.get("recording") else "was stopped")
+        + (f" (session {intent.get('session_id')})" if intent.get("session_id") else "")
+    )
+    return EXIT_OK
+
+
+def cmd_uninstall_boot(args: argparse.Namespace) -> int:
+    if uninstall_boot():
+        _say("Boot hook removed. Recording no longer resumes after a reboot.")
+    else:
+        _say("No boot hook was installed.")
     return EXIT_OK
 
 
@@ -478,6 +554,14 @@ def build_parser() -> argparse.ArgumentParser:
     importer.add_argument("video", help="path of the recording")
     importer.set_defaults(handler=cmd_import)
 
+    commands.add_parser("resume", help="recover after a reboot and keep recording").set_defaults(handler=cmd_resume)
+    commands.add_parser("install-boot", help="install the boot hook that resumes recording").set_defaults(
+        handler=cmd_install_boot
+    )
+    commands.add_parser("uninstall-boot", help="remove the boot hook").set_defaults(handler=cmd_uninstall_boot)
+    commands.add_parser("boot-status", help="show the boot hook and resume state").set_defaults(
+        handler=cmd_boot_status
+    )
     commands.add_parser("configure", help="settings, destinations and ADB setup").set_defaults(handler=cmd_configure)
     commands.add_parser("setup-adb", help="pair and connect ADB to this phone").set_defaults(handler=cmd_setup_adb)
     commands.add_parser("test-destinations", help="check every enabled destination").set_defaults(

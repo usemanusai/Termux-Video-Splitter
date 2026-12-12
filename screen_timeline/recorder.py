@@ -27,6 +27,8 @@ from .android import (
     capture_command_variants,
     find_device,
 )
+from .battery import read_battery, should_stop
+from .boot import write_intent
 from .capture import NO_FRAME, CaptureError, FileCapture, FrameQueue, LiveCapture
 from .config import Config, state_dir
 from .daemon import QUEUE_NAME, TOUCH_MARKER, write_status
@@ -51,6 +53,10 @@ log = logging.getLogger("screen_timeline.recorder")
 # treats it as hung. The loop wakes many times a second, so this only trips
 # on a genuine stall.
 STALL_LIMIT_S = 60.0
+
+# How often the battery is checked. A discharge from 100 % takes hours, so a
+# slow cadence costs nothing and still stops well before the phone does.
+BATTERY_CHECK_S = 120.0
 
 # How long a candidate capture path is watched before it counts as working.
 # A real segment runs for minutes or not at all, so the probe asks for a
@@ -123,6 +129,8 @@ class Recorder:
         self.plan: CapturePlan | None = None
         self.summary: dict[str, Any] | None = None
         self.recovered: list[str] = []
+        self.resumed_from: str = ""
+        self._stop_reason = ""
         self._started_ms = now_ms()
         self._watchdog = threading.Thread(target=self._watch, name="watchdog", daemon=True)
         self._watchdog_stop = threading.Event()
@@ -410,7 +418,13 @@ class Recorder:
             if discarded:
                 log.warning("discarded %d queued deliveries for destinations that no longer exist", discarded)
             self.housekeeper = Housekeeper(self.config, self.store)
-            self.recovered = recover_sessions(self.config, self.store, self.delivery)
+            recovered = recover_sessions(self.config, self.store, self.delivery)
+            self.recovered = [session_id for session_id, _source in recovered]
+            # Continue the story: a live session that a reboot interrupted is
+            # the one this new recording follows on from.
+            self.resumed_from = next(
+                (session_id for session_id, source in reversed(recovered) if source == "live"), ""
+            )
             self.delivery.start()
             self._watchdog.start()
             if self.drain_only:
@@ -443,13 +457,20 @@ class Recorder:
         if wants_touch:
             self.touch = TouchLogger(self.shell, self._on_touch)
             self.touch.start()
-        self.session.begin(device=device or None, touch_log="available" if wants_touch else "unavailable")
+        facts: dict[str, Any] = {"touch_log": "available" if wants_touch else "unavailable"}
+        if self.resumed_from:
+            facts["resumed_from"] = self.resumed_from
+        self.session.begin(device=device or None, **facts)
+        # Written after the session exists: from here on, a dead battery or a
+        # reboot must lead to recording again, not to a silent stop.
+        write_intent(True, self.session.session_id)
         self.capture.start()
         self.phase = "recording"
         log.info("recording session %s", self.session.session_id)
 
         session, capture = self.session, self.capture
         applied_level = LEVEL_OK
+        next_battery_check = time.monotonic() + BATTERY_CHECK_S
         while not self._stop.is_set():
             self._heartbeat = time.monotonic()
             item = frames.get(0.05)
@@ -466,6 +487,17 @@ class Recorder:
             if self._storage_level != applied_level:
                 applied_level = self._storage_level
                 session.set_storage_level(applied_level, stamp)
+            if time.monotonic() >= next_battery_check:
+                next_battery_check = time.monotonic() + BATTERY_CHECK_S
+                state = read_battery()
+                if should_stop(state, capture_config.battery_stop_percent):
+                    log.warning(
+                        "battery at %d%% and discharging: stopping cleanly so the bundle is written",
+                        state.percent if state else -1,
+                    )
+                    session.journal.write("battery_stop", now_ms(), percent=state.percent if state else None)
+                    self._stop_reason = "battery low"
+                    self._stop.set()
 
         self.phase = "finalizing"
         log.info("stopping capture")
@@ -483,7 +515,8 @@ class Recorder:
             self.touch.stop()
             if self.touch.state == "unavailable":
                 log.warning("touch events were not available on this device")
-        self.summary = session.finish(now_ms(), "stopped")
+        self.summary = session.finish(now_ms(), self._stop_reason or "stopped")
+        write_intent(False)
         if self.shell is not None:
             self.shell.stop_screenrecord()
             restore_touch_indicator(self.shell)

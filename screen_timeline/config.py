@@ -64,6 +64,10 @@ class CaptureConfig:
     flush_gap_ms: int = 60
     show_touches: bool = True
     log_touch_events: bool = True
+    # Clean shutdown at this battery percentage while discharging. 0 disables
+    # the check. A sudden power loss is already safe, but a clean stop also
+    # writes the bundle and starts delivery while there is still time.
+    battery_stop_percent: int = 5
 
 
 @dataclass
@@ -115,6 +119,10 @@ class StorageConfig:
     hard_free_fraction: float = 0.03
     hard_free_min_mb: int = 500
     stop_drain_timeout_s: int = 120
+    # When the phone boots (or the recorder restarts) and the previous run
+    # was recording, keep recording: recover the interrupted session first,
+    # then start a new one linked to it.
+    resume_on_boot: bool = True
 
 
 @dataclass
@@ -211,6 +219,7 @@ def validate(config: Config) -> list[str]:
     _check_range(problems, "capture.segment_seconds", cap.segment_seconds, 10, 180)
     _check_range(problems, "capture.overlap_ms", cap.overlap_ms, 500, 8000)
     _check_range(problems, "capture.flush_gap_ms", cap.flush_gap_ms, 10, 1000)
+    _check_range(problems, "capture.battery_stop_percent", cap.battery_stop_percent, 0, 50)
     if cap.overlap_ms >= cap.segment_seconds * 1000:
         problems.append("capture.overlap_ms: must be shorter than one segment")
 
@@ -258,6 +267,8 @@ def validate(config: Config) -> list[str]:
     if sto.hard_free_fraction > sto.soft_free_fraction or sto.hard_free_min_mb > sto.soft_free_min_mb:
         problems.append("storage: the hard free-space floor must not be above the soft floor")
     _check_range(problems, "storage.stop_drain_timeout_s", sto.stop_drain_timeout_s, 0, 86_400)
+    if not isinstance(sto.resume_on_boot, bool):
+        problems.append("storage.resume_on_boot: must be true or false")
 
     from .sinks import validate_sink_options
 

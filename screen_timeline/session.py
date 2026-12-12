@@ -24,6 +24,7 @@ from .detector import (
     StoreRequest,
     Transient,
 )
+from .durable import fsync_directory
 from .frames import Frame, encode_image, image_extension
 from .h264 import now_ms
 from .store import Store
@@ -230,7 +231,10 @@ class SessionWriter:
             partial = target.with_name(f".{target.name}.partial")
             with open(partial, "wb") as handle:
                 handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
             os.replace(partial, target)
+            fsync_directory(target.parent)
         except (OSError, RuntimeError, ValueError) as error:
             log.error("could not store %s: %s", frame_id, error)
             self.stats.frames_suppressed += 1
@@ -314,17 +318,21 @@ def finalize_session(
     return summary
 
 
-def recover_sessions(config: Config, store: Store, delivery: DeliveryManager) -> list[str]:
-    """Finish sessions that a previous run left open, for example after a crash."""
-    recovered: list[str] = []
+def recover_sessions(config: Config, store: Store, delivery: DeliveryManager) -> list[tuple[str, str]]:
+    """Finish sessions that a previous run left open, for example after a crash.
+
+    Returns (session id, source) pairs so a new recording can link itself to
+    the interrupted one it continues.
+    """
+    recovered: list[tuple[str, str]] = []
     held = store.held_artifacts()
     if held:
         store.release(held, delivery.sinks_by_kind())
-    for session_id, _source, directory, _started in store.unfinished_sessions():
+    for session_id, source, directory, _started in store.unfinished_sessions():
         session_dir = Path(directory)
         try:
             finalize_session(config, store, delivery, session_id, session_dir)
-            recovered.append(session_id)
+            recovered.append((session_id, source))
             log.warning("recovered unfinished session %s", session_id)
         except (OSError, ValueError) as error:
             log.error("could not recover session %s: %s", session_id, error)

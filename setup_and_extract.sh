@@ -59,6 +59,23 @@ screen_timeline() {
     PYTHONPATH="$TIMELINE_HOME${PYTHONPATH:+:$PYTHONPATH}" python -m screen_timeline "$@"
 }
 
+toggle_boot_hook() {
+    if python -m screen_timeline boot-status | grep -q "installed"; then
+        if confirm "Remove the boot hook so recording no longer resumes after a reboot"; then
+            python -m screen_timeline uninstall-boot
+        fi
+    else
+        if confirm "Install the boot hook so recording resumes after a reboot (needs the Termux:Boot app)"; then
+            python -m screen_timeline install-boot
+        fi
+    fi
+}
+
+confirm() {
+    read -r -p "$1? [y/N] " answer
+    case "$answer" in y|Y|yes|Yes) return 0 ;; *) return 1 ;; esac
+}
+
 live_menu() {
     local choice
     while true; do
@@ -75,6 +92,7 @@ live_menu() {
         echo "  [5] Connect ADB to this phone (one-time setup)"
         echo "  [6] Check destinations"
         echo "  [7] Deliver queued files now"
+        echo "  [8] Resume after reboot: install/remove the boot hook"
         echo "  [b] Back"
         echo "  [q] Quit"
         read -r -p "Choice: " choice
@@ -86,9 +104,10 @@ live_menu() {
             5) screen_timeline setup-adb ;;
             6) screen_timeline test-destinations ;;
             7) screen_timeline flush ;;
+            8) toggle_boot_hook ;;
             b|B) return 0 ;;
             q|Q) echo "Exiting..."; exit 0 ;;
-            *) echo "Please enter 1-7, b or q." ;;
+            *) echo "Please enter 1-8, b or q." ;;
         esac
     done
 }

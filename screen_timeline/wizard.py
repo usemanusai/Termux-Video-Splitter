@@ -288,7 +288,17 @@ def _capture_menu(config: Config) -> None:
     _apply(config, lambda c: setattr(c.capture, "bit_rate", int(megabits * 1_000_000)))
     touches = _ask_yes("Show a dot where the screen is touched", capture.show_touches)
     log_touches = _ask_yes("Log every touch with position and time", capture.log_touch_events)
-    _apply(config, lambda c: (setattr(c.capture, "show_touches", touches), setattr(c.capture, "log_touch_events", log_touches)))
+    battery = _ask_number(
+        "Stop recording cleanly at this battery percentage while discharging (0 keeps recording to the end)",
+        capture.battery_stop_percent, lambda t: float(int(t)),
+    )
+
+    def change(c: Config) -> None:
+        c.capture.show_touches = touches
+        c.capture.log_touch_events = log_touches
+        c.capture.battery_stop_percent = int(battery)
+
+    _apply(config, change)
 
 
 def _detection_menu(config: Config) -> None:
@@ -332,6 +342,9 @@ def _output_menu(config: Config) -> None:
     recycle = _ask_yes(
         "Delete a file from the phone once every destination has confirmed it", storage.recycle == "auto"
     )
+    resume = _ask_yes(
+        "After a reboot, recover the interrupted session and record again", storage.resume_on_boot
+    )
 
     def change(c: Config) -> None:
         c.output.image_format = image_format
@@ -339,6 +352,7 @@ def _output_menu(config: Config) -> None:
         c.output.max_width = max_width
         c.storage.data_dir = data_dir
         c.storage.recycle = "auto" if recycle else "never"
+        c.storage.resume_on_boot = resume
 
     _apply(config, change)
 
