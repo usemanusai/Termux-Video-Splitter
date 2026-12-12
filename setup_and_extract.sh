@@ -1,12 +1,27 @@
 #!/bin/bash
 # setup_and_extract.sh
 
-echo "Updating Termux package lists..."
-pkg update -y
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# Added findutils and ncurses-utils to guarantee sorting and UI work properly
-echo "Installing dependencies (ffmpeg, python, opencv-python, findutils, ncurses-utils)..."
-pkg install -y ffmpeg python opencv-python findutils ncurses-utils
+# Packages are only installed when something is missing, so the menu opens
+# at once on every later run.
+missing_dependency() {
+    local tool
+    for tool in ffmpeg ffprobe python find tput adb; do
+        command -v "$tool" >/dev/null 2>&1 || return 0
+    done
+    python -c "import cv2, numpy" >/dev/null 2>&1 || return 0
+    return 1
+}
+
+if missing_dependency; then
+    echo "Updating Termux package lists..."
+    pkg update -y
+
+    # findutils and ncurses-utils guarantee sorting and the menu, android-tools provides adb for live recording
+    echo "Installing dependencies (ffmpeg, python, opencv-python, findutils, ncurses-utils, android-tools)..."
+    pkg install -y ffmpeg python opencv-python findutils ncurses-utils android-tools
+fi
 
 # Ensure termux has Android storage access
 if [ ! -r /storage/emulated/0 ]; then
@@ -24,6 +39,75 @@ FRAMES_DIR="$WORKSPACE_DIR/frames"
 mkdir -p "$WORKSPACE_DIR"
 mkdir -p "$FRAMES_DIR"
 cd "$WORKSPACE_DIR"
+
+# ---------------------------------------------------------
+# MAIN MENU AND LIVE SCREEN RECORDING
+# ---------------------------------------------------------
+TIMELINE_HOME=""
+for candidate in "$SCRIPT_DIR" "$WORKSPACE_DIR"; do
+    if [ -f "$candidate/screen_timeline/__main__.py" ]; then
+        TIMELINE_HOME="$candidate"
+        break
+    fi
+done
+
+screen_timeline() {
+    if [ -z "$TIMELINE_HOME" ]; then
+        echo "The screen_timeline folder is missing. Unzip full.zip next to this script or into $WORKSPACE_DIR."
+        return 1
+    fi
+    PYTHONPATH="$TIMELINE_HOME${PYTHONPATH:+:$PYTHONPATH}" python -m screen_timeline "$@"
+}
+
+live_menu() {
+    local choice
+    while true; do
+        echo ""
+        echo "================================================================"
+        echo "  Live screen recording"
+        echo "================================================================"
+        screen_timeline status
+        echo ""
+        echo "  [1] Start recording"
+        echo "  [2] Stop recording"
+        echo "  [3] Refresh status"
+        echo "  [4] Settings and destinations"
+        echo "  [5] Connect ADB to this phone (one-time setup)"
+        echo "  [6] Check destinations"
+        echo "  [7] Deliver queued files now"
+        echo "  [b] Back"
+        echo "  [q] Quit"
+        read -r -p "Choice: " choice
+        case "$choice" in
+            1) screen_timeline start ;;
+            2) screen_timeline stop ;;
+            3|"") ;;
+            4) screen_timeline configure ;;
+            5) screen_timeline setup-adb ;;
+            6) screen_timeline test-destinations ;;
+            7) screen_timeline flush ;;
+            b|B) return 0 ;;
+            q|Q) echo "Exiting..."; exit 0 ;;
+            *) echo "Please enter 1-7, b or q." ;;
+        esac
+    done
+}
+
+while true; do
+    echo ""
+    echo "What do you want to do?"
+    echo "  [1] Work with an existing video (screenshots, shrink, smart timeline)"
+    echo "  [2] Live screen recording (start, stop, destinations)"
+    echo "  [q] Quit"
+    read -r -p "Choice [1]: " main_choice
+    main_choice=${main_choice:-1}
+    case "$main_choice" in
+        1) break ;;
+        2) live_menu ;;
+        q|Q) echo "Exiting..."; exit 0 ;;
+        *) echo "Please enter 1, 2 or q." ;;
+    esac
+done
 
 echo ""
 echo "Scanning entire phone for video files (mp4, m4v, mov, mkv, webm, 3gp, avi) and sorting by newest..."
@@ -156,11 +240,12 @@ prompt_action() {
         echo "  [1] Extract screenshots"
         echo "  [2] Shrink video size (re-encode to H.265)"
         echo "  [3] Shrink video size, then extract screenshots from the original"
+        echo "  [4] Build a smart timeline (one screenshot per screen change, idle time removed)"
         read -r -p "Choice [1]: " choice
         choice=${choice:-1}
         case "$choice" in
-            1|2|3) ACTION="$choice"; return 0 ;;
-            *) echo "Please enter 1, 2 or 3." ;;
+            1|2|3|4) ACTION="$choice"; return 0 ;;
+            *) echo "Please enter 1, 2, 3 or 4." ;;
         esac
     done
 }
@@ -393,6 +478,11 @@ extract_screenshots() {
 }
 
 prompt_action
+
+if [[ "$ACTION" == "4" ]]; then
+    screen_timeline import "$INPUT_VIDEO"
+    exit $?
+fi
 
 if [[ "$ACTION" == "2" || "$ACTION" == "3" ]]; then
     prompt_crf
