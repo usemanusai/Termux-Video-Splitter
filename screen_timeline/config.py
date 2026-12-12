@@ -275,7 +275,29 @@ def validate(config: Config) -> list[str]:
         else:
             seen.add(name)
         problems.extend(f"{label}: {p}" for p in validate_sink_options(sink))
+        if isinstance(sink, dict) and sink.get("type") == "local":
+            problems.extend(f"{label}: {p}" for p in _local_folder_problems(sink, sto.data_dir))
     return problems
+
+
+def _local_folder_problems(sink: dict[str, Any], data_dir: str) -> list[str]:
+    """Refuse a local destination that would deliver a file onto itself.
+
+    Pointing the destination at the recorder's own session folder makes every
+    "delivered" copy the source file, and the watchdog then deletes the only
+    copy that exists under ``recycle = "auto"``.
+    """
+    path = sink.get("path")
+    if not isinstance(path, str) or not path.strip():
+        return []
+    try:
+        target = Path(os.path.expanduser(path)).resolve()
+        source = Path(os.path.expanduser(data_dir)).resolve()
+    except (OSError, RuntimeError):
+        return []
+    if target == source or source in target.parents:
+        return ["path: must not be the recorder's own sessions folder; choose a different folder"]
+    return []
 
 
 def from_dict(data: Any) -> Config:

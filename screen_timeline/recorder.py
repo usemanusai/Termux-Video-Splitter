@@ -16,7 +16,7 @@ import signal
 import subprocess
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 from . import __version__
 from .android import UNLIMITED_RECORDING_SDK, DeviceError, DeviceShell, resolve_serial, screenrecord_command
@@ -198,11 +198,12 @@ class Recorder:
                 write_status(self.status())
                 os.kill(os.getpid(), signal.SIGKILL)
 
-    def _prepare_device(self) -> tuple[list[str], float | None, dict[str, Any]]:
+    def _prepare_device(self) -> tuple[Callable[[], list[str]], float | None, dict[str, Any]]:
         """Connect to the device and build the capture command."""
         capture = self.config.capture
         if capture.method == "command":
-            return list(capture.command), None, {}
+            fixed = list(capture.command)
+            return lambda: list(fixed), None, {}
         serial = resolve_serial(capture.adb_serial) if capture.method == "adb" else ""
         shell = DeviceShell(capture.method, serial)
         self.shell = shell
@@ -211,7 +212,7 @@ class Recorder:
         unlimited = facts.sdk >= UNLIMITED_RECORDING_SDK
         limit_s = 0 if unlimited else capture.segment_seconds
         rotate_after = None if unlimited else capture.segment_seconds - capture.overlap_ms / 1000.0
-        argv = shell.argv(screenrecord_command(capture, limit_s), binary=True)
+        command = screenrecord_command(capture, limit_s)
         if capture.show_touches:
             try:
                 previous = shell.get_show_touches()
@@ -221,15 +222,22 @@ class Recorder:
             except (DeviceError, OSError) as error:
                 log.warning("could not turn on the touch indicator: %s", error)
         device = {"model": facts.model, "release": facts.release, "sdk": facts.sdk, "screen": facts.screen}
-        return argv, rotate_after, device
+        return lambda: shell.argv(command, binary=True), rotate_after, device
 
     def _reconnect(self, reason: str) -> None:
         """Called by the capture supervisor after a failed segment."""
-        if self.config.capture.method == "adb" and self.shell is not None:
+        shell = self.shell
+        if self.config.capture.method == "adb" and shell is not None:
             try:
-                resolve_serial(self.shell.serial)
+                serial = resolve_serial(shell.serial)
             except DeviceError as error:
                 log.warning("device not reachable: %s", error)
+                return
+            if serial != shell.serial:
+                # Wireless debugging hands out a new port after a reconnect,
+                # so the running session and the touch reader have to follow.
+                log.warning("device reconnected as %s (was %s)", serial, shell.serial)
+                shell.serial = serial
 
     def _on_touch(self, event: TouchEvent) -> None:
         session = self.session
@@ -268,12 +276,12 @@ class Recorder:
             self._shutdown()
 
     def _record(self) -> int:
-        argv, rotate_after, device = self._prepare_device()
+        argv_factory, rotate_after, device = self._prepare_device()
         _wake_lock(True)
         frames = FrameQueue(capacity=6, drop_oldest=True)
         capture_config = self.config.capture
         self.capture = LiveCapture(
-            lambda: list(argv), frames, capture_config.flush_gap_ms, rotate_after, on_failure=self._reconnect
+            argv_factory, frames, capture_config.flush_gap_ms, rotate_after, on_failure=self._reconnect
         )
         origin = now_ms()
         assert self.store is not None and self.delivery is not None

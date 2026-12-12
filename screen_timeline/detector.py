@@ -72,7 +72,7 @@ class Analyzer:
         return frame.width == self.width and frame.height == self.height
 
     def small(self, frame: Frame) -> np.ndarray:
-        image = np.ascontiguousarray(frame.luma[:: self.step, :: self.step])
+        image = np.array(frame.luma[:: self.step, :: self.step], copy=True)
         if self._has_ignored:
             image[self._ignored] = 0
         return image
@@ -170,6 +170,7 @@ class ChangeDetector:
         self.frames_seen = 0
         self._alt_small: np.ndarray | None = None
         self._ref_small: np.ndarray | None = None
+        self._written_small: np.ndarray | None = None
         self._latest: Frame | None = None
         self._latest_small: np.ndarray | None = None
         self._in_motion = False
@@ -183,6 +184,15 @@ class ChangeDetector:
     @property
     def in_motion(self) -> bool:
         return self._in_motion
+
+    def note_written(self, request: StoreRequest) -> None:
+        """Record that a requested frame really reached the disk.
+
+        Change detection compares against the last frame the session asked to
+        store, which may later be dropped when storage is full. Recovery
+        compares against the last frame that was actually kept instead.
+        """
+        self._written_small = request.small
 
     def _store(self, frame: Frame, small: np.ndarray, trigger: str, change: float, box: Box | None) -> StoreRequest:
         self._ref_small = small
@@ -286,14 +296,18 @@ class ChangeDetector:
         return []
 
     def snapshot(self) -> StoreRequest | None:
-        """Request the current screen if it differs from the last stored frame.
+        """Request the current screen if it differs from the last kept frame.
 
         Used when storing resumes after a storage pause, so the state that is
         on screen right now is not lost until the next change.
         """
         if self.analyzer is None or self._latest is None:
             return None
-        change_ref, box = self.analyzer.fraction_and_box(self._ref_small, self._latest_small)
+        written = self._written_small
+        if written is None or written.shape != self._latest_small.shape:
+            # Nothing survived the pause, so whatever is on screen is new.
+            return self._store(self._latest, self._latest_small, TRIGGER_SETTLED, 1.0, (0.0, 0.0, 1.0, 1.0))
+        change_ref, box = self.analyzer.fraction_and_box(written, self._latest_small)
         if change_ref < self.config.min_change_settled:
             return None
         return self._store(self._latest, self._latest_small, TRIGGER_SETTLED, change_ref, box)

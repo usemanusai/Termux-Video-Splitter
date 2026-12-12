@@ -269,17 +269,76 @@ def test_resolution_change_starts_a_new_baseline():
     assert [trig for _, _, trig in h.stored] == ["initial", "resized"]
 
 
-def test_snapshot_returns_current_screen_after_a_storage_pause():
+def test_snapshot_returns_the_screen_that_settled_during_a_storage_pause():
     detector = ChangeDetector(DetectionConfig())
     base = small(S.chat(LINES))
     changed = small(S.chat(LINES + ["Agent: new line"]))
-    detector.on_frame(make_frame(base, 0))
+    initial = [o for o in detector.on_frame(make_frame(base, 0)) if isinstance(o, StoreRequest)]
+    detector.note_written(initial[0])
     assert detector.snapshot() is None
     detector.on_frame(make_frame(changed, 100))
-    # Pretend the settled frame was discarded during a pause: reference moved on.
+    # The settled frame is written and then discarded when storage runs out,
+    # so the reference moved past a screen that never reached the disk.
     outputs = detector.tick(1000)
-    assert any(isinstance(o, StoreRequest) for o in outputs)
+    settled = [o for o in outputs if isinstance(o, StoreRequest)]
+    assert settled
+    recovered = detector.snapshot()
+    assert recovered is not None and recovered.frame.ts_ms == 100
+    detector.note_written(recovered)
     assert detector.snapshot() is None
+
+
+def test_snapshot_after_a_pause_with_nothing_written_keeps_the_screen():
+    detector = ChangeDetector(DetectionConfig())
+    base = small(S.chat(LINES))
+    detector.on_frame(make_frame(base, 0))
+    # Every write during the pause was suppressed, so nothing survives.
+    recovered = detector.snapshot()
+    assert recovered is not None and recovered.frame.ts_ms == 0
+
+
+def test_the_screen_that_settled_during_a_storage_pause_is_kept(home):
+    """A state that appears while storage is full must still reach the bundle."""
+    from screen_timeline.config import Config
+    from screen_timeline.delivery import DeliveryManager
+    from screen_timeline.session import LEVEL_CRITICAL, LEVEL_OK, SessionWriter
+    from screen_timeline.sinks import build_sinks
+    from screen_timeline.store import Store
+
+    config = Config()
+    config.storage.data_dir = str(home / "sessions")
+    store = Store(home / "queue.db")
+    delivery = DeliveryManager(store, build_sinks([]))
+    writer = SessionWriter(config, store, delivery, "s1", True, 0)
+    writer.begin()
+    writer.on_frame(make_frame(small(S.chat(LINES)), 0))
+    writer.set_storage_level(LEVEL_CRITICAL, 100)
+    writer.on_frame(make_frame(small(S.chat(LINES + ["Agent: new line"])), 1000))
+    writer.tick(2000)
+    assert writer.stats.frames_suppressed == 1, "the settled state had to wait for space"
+    assert writer.stats.frames_stored == 1
+
+    writer.set_storage_level(LEVEL_OK, 4000)
+
+    assert writer.stats.frames_stored == 2, "the paused state is lost when storing resumes"
+    files = sorted((writer.dir / "frames").iterdir())
+    assert len(files) == 2
+
+
+def test_masking_leaves_the_source_frame_untouched():
+    """A small screen is analysed without subsampling, so the mask must copy."""
+    from screen_timeline.detector import Analyzer
+
+    image = S.shrink(S.chat(LINES), 270)
+    frame = make_frame(image, 0)
+    analyzer = Analyzer(frame.width, frame.height, DetectionConfig())
+    assert analyzer.step == 1 and analyzer._has_ignored, "the test needs an unsampled, masked analysis"
+    before = frame.luma.copy()
+    small_image = analyzer.small(frame)
+    assert (frame.luma == before).all(), "masking must not write into the captured frame"
+    assert small_image[0].sum() == 0, "ignored rows are still zeroed in the comparison image"
+    small_image[100, 100] = 255
+    assert (frame.luma == before).all(), "the comparison image must not alias the frame"
 
 
 def test_region_ignores_stray_pixels():

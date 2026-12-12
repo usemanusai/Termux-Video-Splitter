@@ -149,6 +149,26 @@ def test_single_touch_panel_without_tracking_ids():
     assert abs(events[0].x - 0.5) < 0.01
 
 
+def test_a_repeat_tap_keeps_the_axis_the_panel_did_not_report():
+    """The kernel leaves an unchanged axis out, so the slot keeps its value."""
+    events = feed(tracker(), """
+[     1.000000] EV_ABS       ABS_MT_TRACKING_ID   00000001
+[     1.000000] EV_ABS       ABS_MT_POSITION_X    0000021c
+[     1.000000] EV_ABS       ABS_MT_POSITION_Y    000004b0
+[     1.000000] EV_SYN       SYN_REPORT           00000000
+[     1.080000] EV_ABS       ABS_MT_TRACKING_ID   ffffffff
+[     1.080000] EV_SYN       SYN_REPORT           00000000
+[     2.000000] EV_ABS       ABS_MT_TRACKING_ID   00000002
+[     2.000000] EV_ABS       ABS_MT_POSITION_Y    00000960
+[     2.000000] EV_SYN       SYN_REPORT           00000000
+[     2.080000] EV_ABS       ABS_MT_TRACKING_ID   ffffffff
+[     2.080000] EV_SYN       SYN_REPORT           00000000
+""")
+    assert [e.gesture for e in events] == ["tap", "tap"]
+    assert abs(events[1].x - 0.5) < 0.01, "the unchanged x axis must not fall back to the origin"
+    assert events[1].y > 0.6
+
+
 def test_clock_mapper_uses_the_smallest_delay():
     mapper = ClockMapper()
     mapper.observe(100.0, 1_000_100_050)

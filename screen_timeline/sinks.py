@@ -172,6 +172,12 @@ class LocalSink(Sink):
                 results[item.id] = problem
                 continue
             target = self.root / item.session_id / item.rel_path
+            if target.resolve() == item.path.resolve():
+                # The destination is the recorder's own folder. Copying would
+                # only rewrite the source, and the watchdog would then treat
+                # this as a confirmed copy and delete the only one.
+                results[item.id] = Result(False, f"{self.root} is the recorder's own session folder", permanent=True)
+                continue
             partial = target.with_name(f".{target.name}.{uuid.uuid4().hex[:8]}.partial")
             try:
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -903,8 +909,11 @@ class EmailSink(Sink):
             )
 
         client = self._connect()
+        refused: dict[str, tuple[int, bytes]] = {}
         try:
-            client.send_message(message)
+            # A partial refusal comes back as a dict instead of an exception,
+            # so it has to be checked rather than caught.
+            refused = client.send_message(message)
         except smtplib.SMTPRecipientsRefused as error:
             raise SinkUnavailable(f"recipients refused: {list(error.recipients)}", retry_after_s=600) from None
         except smtplib.SMTPSenderRefused as error:
@@ -924,6 +933,21 @@ class EmailSink(Sink):
                 client.quit()
             except (smtplib.SMTPException, OSError):
                 pass
+        if refused:
+            # Some recipients took the message and rejected the rest. Retrying
+            # would mail the others twice, so a permanent refusal is reported
+            # as failed instead of delivered, and only a temporary one retries.
+            detail = "mail server refused " + ", ".join(sorted(refused))
+            retry = any(code // 100 == 4 for code, _ in refused.values())
+            return {
+                **results,
+                **{
+                    item.id: Result(
+                        False, detail, permanent=not retry, retry_after_s=600 if retry else None
+                    )
+                    for item in chosen
+                },
+            }
         for item in chosen:
             results[item.id] = Result(True)
         return results

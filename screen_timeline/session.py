@@ -239,6 +239,7 @@ class SessionWriter:
         self._artifact_ids[frame_id] = artifact_id
         self._last_frame_id = frame_id
         self.tracker.register(request, frame_id)
+        self.detector.note_written(request)
         self.stats.frames_stored += 1
         self.stats.bytes_stored += len(payload)
         self.journal.write(

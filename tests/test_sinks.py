@@ -97,6 +97,16 @@ def test_local_sink_copies_and_reports_missing(tmp_path):
     assert not list((tmp_path / "shared").rglob("*.partial"))
 
 
+def test_local_sink_refuses_to_copy_a_file_onto_itself(tmp_path):
+    """A destination inside the session folder must not be reported as a copy."""
+    items = make_items(tmp_path)
+    sink = LocalSink({"name": "phone", "type": "local", "path": str(tmp_path / "sessions")})
+    results = sink.send(items)
+    assert not results[1].ok and results[1].permanent
+    assert "own session folder" in results[1].error
+    assert Path(items[0].path).read_bytes() == b"\xff\xd8" + bytes([0]) * 2000 + b"\xff\xd9"
+
+
 def test_local_sink_check_fails_for_unwritable_folder(tmp_path):
     blocker = tmp_path / "file"
     blocker.write_text("x")
@@ -417,6 +427,52 @@ def test_email_sink_batches_attachments_within_the_size_limit(tmp_path, smtp_ser
     assert [a.get_filename() for a in attachments] == ["frames_f000001.jpg", "frames_f000002.jpg"]
     assert attachments[0].get_payload(decode=True) == Path(items[0].path).read_bytes()
     assert items[0].session_id in message["Subject"]
+
+
+@pytest.fixture()
+def refusing_smtp_server():
+    """A mail server that accepts one recipient and permanently refuses another."""
+    controller_module = pytest.importorskip("aiosmtpd.controller")
+
+    class Refuse:
+        def __init__(self):
+            self.messages = []
+
+        async def handle_RCPT(self, server, session, envelope, address, rcpt_options):
+            if address == "bad@example.com":
+                return "550 5.1.1 no such user"
+            envelope.rcpt_tos.append(address)
+            return "250 OK"
+
+        async def handle_DATA(self, server, session, envelope):
+            self.messages.append((envelope.mail_from, list(envelope.rcpt_tos), envelope.content))
+            return "250 OK"
+
+    import socket
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    handler = Refuse()
+    controller = controller_module.Controller(handler, hostname="127.0.0.1", port=port, ready_timeout=10)
+    controller.start()
+    yield port, handler
+    controller.stop()
+
+
+def test_email_sink_does_not_call_a_partial_refusal_delivered(tmp_path, refusing_smtp_server):
+    port, handler = refusing_smtp_server
+    items = make_items(tmp_path, 2)
+    sink = EmailSink({
+        "name": "mail", "type": "email", "smtp_host": "127.0.0.1", "smtp_port": port, "security": "none",
+        "sender": "phone@example.com", "recipients": ["me@example.com", "bad@example.com"], "max_batch_mb": 1,
+    })
+    results = sink.send(items)
+    assert sorted(results) == [1, 2]
+    for result in results.values():
+        assert not result.ok, "a refused recipient means the files did not reach everyone"
+        assert "bad@example.com" in result.error
+    assert handler.messages and handler.messages[0][1] == ["me@example.com"]
 
 
 def test_email_sink_unreachable_server_is_unavailable(tmp_path):

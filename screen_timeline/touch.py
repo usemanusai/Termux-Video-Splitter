@@ -123,6 +123,8 @@ class GestureTracker:
     _pointers: dict[int, _Pointer] = field(default_factory=dict)
     _pending_x: dict[int, int] = field(default_factory=dict)
     _pending_y: dict[int, int] = field(default_factory=dict)
+    _axis_x: dict[int, int] = field(default_factory=dict)
+    _axis_y: dict[int, int] = field(default_factory=dict)
     _lifted: list[int] = field(default_factory=list)
     _started: list[int] = field(default_factory=list)
     _uses_tracking_ids: bool = False
@@ -149,8 +151,10 @@ class GestureTracker:
                     self._started.append(self._slot)
             elif code == "ABS_MT_POSITION_X":
                 self._pending_x[self._slot] = number
+                self._axis_x[self._slot] = number
             elif code == "ABS_MT_POSITION_Y":
                 self._pending_y[self._slot] = number
+                self._axis_y[self._slot] = number
             return []
         if kind == "EV_KEY" and code == "BTN_TOUCH" and not self._uses_tracking_ids:
             if value in ("DOWN", "00000001"):
@@ -165,17 +169,23 @@ class GestureTracker:
     def _commit(self, stamp_s: float) -> list[TouchEvent]:
         events: list[TouchEvent] = []
         for slot in self._started:
-            x = self._pending_x.get(slot)
-            y = self._pending_y.get(slot)
+            reported_x = self._pending_x.get(slot)
+            reported_y = self._pending_y.get(slot)
             previous = self._pointers.get(slot)
+            # A tap on a spot the panel has not moved away from since repeats
+            # an unchanged axis, and the kernel leaves that axis out of the
+            # report. The last value for the slot is the real position then;
+            # falling back to the origin would put repeat taps in the corner.
+            x = reported_x if reported_x is not None else (previous.x if previous else self._axis_x.get(slot))
+            y = reported_y if reported_y is not None else (previous.y if previous else self._axis_y.get(slot))
             self._pointers[slot] = _Pointer(
                 down_s=stamp_s,
-                x=x if x is not None else (previous.x if previous else 0),
-                y=y if y is not None else (previous.y if previous else 0),
-                start_x=x if x is not None else (previous.x if previous else 0),
-                start_y=y if y is not None else (previous.y if previous else 0),
+                x=x if x is not None else 0,
+                y=y if y is not None else 0,
+                start_x=x if x is not None else 0,
+                start_y=y if y is not None else 0,
                 last_s=stamp_s,
-                has_position=x is not None and y is not None,
+                has_position=reported_x is not None and reported_y is not None,
             )
         for slot in set(self._pending_x) | set(self._pending_y):
             pointer = self._pointers.get(slot)

@@ -87,3 +87,35 @@ def test_stalled_recorder_is_terminated(stopped_recorder, monkeypatch):
 def test_stall_limit_leaves_room_for_a_slow_phone():
     """The limit must be well above the loop's normal 50 ms wake-up."""
     assert STALL_LIMIT_S >= 10.0
+
+
+def test_reconnect_switches_capture_to_the_new_wireless_port(stopped_recorder, monkeypatch):
+    """Wireless debugging hands out a new port, so the capture must follow it."""
+    recorder = stopped_recorder()
+    recorder.config.capture.method = "adb"
+    recorder.config.capture.adb_serial = "192.168.1.5:5555"
+    shell = recorder_module.DeviceShell("adb", "192.168.1.5:5555")
+    recorder.shell = shell
+    monkeypatch.setattr(recorder_module, "resolve_serial", lambda configured: "192.168.1.5:43211")
+
+    recorder._reconnect("capture failed")
+
+    assert shell.serial == "192.168.1.5:43211"
+    assert shell.argv("screenrecord -", binary=True) == [
+        "adb", "-s", "192.168.1.5:43211", "exec-out", "screenrecord -",
+    ]
+
+
+def test_reconnect_keeps_the_serial_when_the_device_is_unreachable(stopped_recorder, monkeypatch):
+    recorder = stopped_recorder()
+    recorder.config.capture.method = "adb"
+    shell = recorder_module.DeviceShell("adb", "192.168.1.5:5555")
+    recorder.shell = shell
+
+    def fail(configured: str) -> str:
+        raise recorder_module.DeviceError("not connected")
+
+    monkeypatch.setattr(recorder_module, "resolve_serial", fail)
+    recorder._reconnect("capture failed")
+
+    assert shell.serial == "192.168.1.5:5555"

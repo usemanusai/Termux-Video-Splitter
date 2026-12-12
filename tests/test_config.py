@@ -120,6 +120,20 @@ def test_duplicate_destination_names_are_refused(home):
     assert any("used twice" in problem for problem in validate(config))
 
 
+def test_a_local_destination_inside_the_sessions_folder_is_refused(home):
+    """Copying a frame onto itself makes the recorder delete its only copy."""
+    config = Config()
+    config.storage.data_dir = str(home / "sessions")
+    config.sinks = [{"name": "phone", "type": "local", "path": str(home / "sessions")}]
+    assert any("sessions folder" in problem for problem in validate(config))
+
+    config.sinks = [{"name": "phone", "type": "local", "path": str(home / "sessions" / "nested")}]
+    assert any("sessions folder" in problem for problem in validate(config))
+
+    config.sinks = [{"name": "phone", "type": "local", "path": str(home / "delivered")}]
+    assert validate(config) == []
+
+
 def test_unknown_setting_is_refused(home):
     data = {"sinks": [{"name": "x", "type": "local", "path": str(home), "bogus": 1}]}
     with pytest.raises(ConfigError) as error:
