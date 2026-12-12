@@ -1,0 +1,522 @@
+from __future__ import annotations
+
+import getpass
+import hashlib
+import json
+import shutil
+import subprocess
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+from screen_timeline import receiver
+from screen_timeline.sinks import (
+    EmailSink,
+    HttpSink,
+    LocalSink,
+    RcloneSink,
+    SinkError,
+    SinkUnavailable,
+    SshSink,
+    TelegramSink,
+    build_sinks,
+    split_ssh_target,
+    validate_sink_options,
+)
+from screen_timeline.store import Artifact
+
+TOKEN = "test-token-0123456789abcdef"
+BOT_TOKEN = "123456789:" + "A" * 35
+
+
+def make_items(folder: Path, count: int = 3, session: str = "20260101-000000-abcd") -> list[Artifact]:
+    session_dir = folder / "sessions" / session
+    (session_dir / "frames").mkdir(parents=True, exist_ok=True)
+    items = []
+    for index in range(count):
+        rel = f"frames/f{index + 1:06d}.jpg"
+        payload = b"\xff\xd8" + bytes([index]) * (2000 + index) + b"\xff\xd9"
+        (session_dir / rel).write_bytes(payload)
+        items.append(
+            Artifact(
+                id=index + 1, session_id=session, session_dir=str(session_dir), kind="frame", rel_path=rel,
+                bytes=len(payload), sha256=hashlib.sha256(payload).hexdigest(), captured_ms=1000 + index,
+                caption=f"f{index + 1:06d} | +00:00:0{index}.000 | state | 12 % changed",
+            )
+        )
+    return items
+
+
+def test_validation_reports_each_problem():
+    assert validate_sink_options({"name": "x", "type": "nope"})
+    assert validate_sink_options({"name": "x", "type": "local"}) == ["path: is required"]
+    assert validate_sink_options({"name": "x", "type": "local", "path": "relative/dir"})
+    assert validate_sink_options({"name": "x", "type": "local", "path": "/abs", "colour": 1})
+    assert validate_sink_options({"name": "x", "type": "http", "url": "ftp://host/x"})
+    assert validate_sink_options({"name": "x", "type": "http", "url": "https://host/x?a=1"})
+    assert not validate_sink_options({"name": "x", "type": "http", "url": "https://host/ingest"})
+    assert validate_sink_options({"name": "x", "type": "telegram", "bot_token": "abc", "chat_id": "-1001"})
+    assert validate_sink_options({"name": "x", "type": "telegram", "bot_token": BOT_TOKEN, "chat_id": "my chat"})
+    assert not validate_sink_options({"name": "x", "type": "telegram", "bot_token": BOT_TOKEN, "chat_id": "-1001234567890"})
+    assert not validate_sink_options({"name": "x", "type": "telegram", "bot_token": BOT_TOKEN, "chat_id": "@my_channel"})
+    assert validate_sink_options(
+        {"name": "x", "type": "email", "smtp_host": "smtp.example.com", "sender": "me", "recipients": ["a@b.co"]}
+    )
+    assert validate_sink_options(
+        {"name": "x", "type": "email", "smtp_host": "smtp.example.com", "sender": "me@b.co", "recipients": []}
+    )
+    assert not validate_sink_options(
+        {"name": "x", "type": "email", "smtp_host": "smtp.example.com", "sender": "me@b.co", "recipients": ["a@b.co"]}
+    )
+    assert validate_sink_options({"name": "x", "type": "ssh", "target": "no-path-here"})
+    assert not validate_sink_options({"name": "x", "type": "ssh", "target": "me@10.0.0.2:/srv/shots"})
+    assert validate_sink_options({"name": "x", "type": "rclone", "remote": "missingcolon"})
+    assert not validate_sink_options({"name": "x", "type": "rclone", "remote": "gdrive:Screen Timeline"})
+    assert validate_sink_options({"name": "x", "type": "local", "path": "/abs", "kinds": ["video"]})
+
+
+def test_ssh_target_parsing():
+    assert split_ssh_target("me@host:/srv/x") == ("me@host", "/srv/x")
+    assert split_ssh_target("me@[fe80::1]:/srv/x") == ("me@[fe80::1]", "/srv/x")
+    assert split_ssh_target("host:relative/dir") == ("host", "relative/dir")
+
+
+def test_local_sink_copies_and_reports_missing(tmp_path):
+    items = make_items(tmp_path)
+    sink = LocalSink({"name": "phone", "type": "local", "path": str(tmp_path / "shared")})
+    assert "writable" in sink.check()
+    Path(items[2].path).unlink()
+    results = sink.send(items)
+    assert results[1].ok and results[2].ok
+    assert not results[3].ok and results[3].permanent
+    copied = tmp_path / "shared" / items[0].session_id / items[0].rel_path
+    assert copied.read_bytes() == Path(items[0].path).read_bytes()
+    assert not list((tmp_path / "shared").rglob("*.partial"))
+
+
+def test_local_sink_refuses_to_copy_a_file_onto_itself(tmp_path):
+    """A destination inside the session folder must not be reported as a copy."""
+    items = make_items(tmp_path)
+    sink = LocalSink({"name": "phone", "type": "local", "path": str(tmp_path / "sessions")})
+    results = sink.send(items)
+    assert not results[1].ok and results[1].permanent
+    assert "own session folder" in results[1].error
+    assert Path(items[0].path).read_bytes() == b"\xff\xd8" + bytes([0]) * 2000 + b"\xff\xd9"
+
+
+def test_local_sink_check_fails_for_unwritable_folder(tmp_path):
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    sink = LocalSink({"name": "phone", "type": "local", "path": str(blocker / "sub")})
+    with pytest.raises(SinkError):
+        sink.check()
+
+
+@pytest.fixture()
+def upload_server(tmp_path):
+    server = receiver.make_server(tmp_path / "received", "127.0.0.1", 0, TOKEN, quiet=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{server.server_address[1]}", tmp_path / "received"
+    server.shutdown()
+    server.server_close()
+
+
+def test_http_sink_uploads_to_the_receiver(tmp_path, upload_server):
+    url, received = upload_server
+    items = make_items(tmp_path)
+    sink = HttpSink({"name": "server", "type": "http", "url": url + "/", "token": TOKEN})
+    assert "HTTP 200" in sink.check()
+    results = sink.send(items)
+    assert all(result.ok for result in results.values())
+    for item in items:
+        assert (received / item.session_id / item.rel_path).read_bytes() == Path(item.path).read_bytes()
+    assert not list(received.rglob("*.partial"))
+
+
+def test_http_sink_wrong_token_pauses_the_destination(tmp_path, upload_server):
+    url, received = upload_server
+    sink = HttpSink({"name": "server", "type": "http", "url": url, "token": "wrong-token-000000000"})
+    with pytest.raises(SinkError):
+        sink.check()
+    with pytest.raises(SinkUnavailable):
+        sink.send(make_items(tmp_path, 1))
+    assert not received.exists() or not any(received.rglob("*.jpg"))
+
+
+def test_http_sink_unreachable_server_is_unavailable(tmp_path):
+    sink = HttpSink({"name": "server", "type": "http", "url": "http://127.0.0.1:9", "timeout_s": 2})
+    with pytest.raises(SinkUnavailable):
+        sink.send(make_items(tmp_path, 1))
+
+
+def test_receiver_rejects_bad_checksum_and_unsafe_paths(tmp_path, upload_server):
+    import http.client
+    from urllib.parse import urlsplit
+
+    url, received = upload_server
+    host = urlsplit(url)
+
+    def put(path: str, body: bytes, digest: str | None = None, token: str = TOKEN):
+        connection = http.client.HTTPConnection(host.hostname, host.port, timeout=10)
+        headers = {"Authorization": f"Bearer {token}", "Content-Length": str(len(body))}
+        if digest is not None:
+            headers["X-Content-SHA256"] = digest
+        connection.request("PUT", path, body=body, headers=headers)
+        response = connection.getresponse()
+        payload = json.loads(response.read())
+        connection.close()
+        return response.status, payload
+
+    assert put("/s1/frames/a.jpg", b"data", hashlib.sha256(b"data").hexdigest())[0] == 201
+    assert put("/s1/frames/b.jpg", b"data", "0" * 64)[0] == 422
+    assert not (received / "s1" / "frames" / "b.jpg").exists()
+    assert put("/s1/%2e%2e/%2e%2e/escape.jpg", b"data")[0] == 400
+    assert put("/onlyonepart", b"data")[0] == 400
+    assert put("/s1/.hidden", b"data")[0] == 400
+    assert put("/s1/frames/c.jpg", b"data", token="nope")[0] == 401
+    assert not (tmp_path / "escape.jpg").exists()
+    assert receiver.split_path("/a/b/../c") is None
+    assert receiver.split_path("/sess/frames/f000001.jpg") == ["sess", "frames", "f000001.jpg"]
+
+
+@pytest.mark.skipif(shutil.which("rclone") is None, reason="rclone is not installed")
+def test_rclone_sink_copies_with_real_rclone(tmp_path):
+    items = make_items(tmp_path)
+    remote = f":local:{tmp_path / 'cloud'}"
+    sink = RcloneSink({"name": "cloud", "type": "rclone", "remote": remote})
+    assert "reachable" in sink.check()
+    results = sink.send(items)
+    assert all(result.ok for result in results.values())
+    for item in items:
+        assert (tmp_path / "cloud" / item.session_id / item.rel_path).read_bytes() == Path(item.path).read_bytes()
+
+
+@pytest.mark.skipif(shutil.which("rclone") is None, reason="rclone is not installed")
+def test_rclone_sink_unknown_remote_is_unavailable(tmp_path):
+    sink = RcloneSink({"name": "cloud", "type": "rclone", "remote": "no_such_remote_xyz:folder"})
+    with pytest.raises(SinkUnavailable):
+        sink.send(make_items(tmp_path, 1))
+    with pytest.raises(SinkError):
+        sink.check()
+
+
+@pytest.fixture()
+def ssh_server(tmp_path):
+    sshd = shutil.which("sshd") or "/usr/sbin/sshd"
+    if not Path(sshd).exists() or shutil.which("rsync") is None or shutil.which("ssh-keygen") is None:
+        pytest.skip("sshd, rsync or ssh-keygen is not available")
+    folder = tmp_path / "sshd"
+    folder.mkdir()
+    for name in ("host_key", "client_key"):
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(folder / name)], check=True)
+    shutil.copy(folder / "client_key.pub", folder / "authorized_keys")
+    (folder / "authorized_keys").chmod(0o600)
+    import socket
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    (folder / "sshd_config").write_text(
+        f"Port {port}\nListenAddress 127.0.0.1\nHostKey {folder}/host_key\nPidFile {folder}/sshd.pid\n"
+        f"AuthorizedKeysFile {folder}/authorized_keys\nPasswordAuthentication no\nUsePAM no\nStrictModes no\n"
+    )
+    started = subprocess.run([sshd, "-f", str(folder / "sshd_config"), "-E", str(folder / "sshd.log")])
+    if started.returncode != 0:
+        pytest.skip("sshd could not be started here")
+    time.sleep(0.6)
+    yield port, folder / "client_key"
+    try:
+        subprocess.run(["kill", (folder / "sshd.pid").read_text().strip()])
+    except OSError:
+        pass
+
+
+def test_ssh_sink_transfers_with_rsync(tmp_path, ssh_server):
+    port, key = ssh_server
+    items = make_items(tmp_path)
+    target = f"{getpass.getuser()}@127.0.0.1:{tmp_path / 'laptop'}"
+    sink = SshSink({"name": "laptop", "type": "ssh", "target": target, "port": port, "identity_file": str(key)})
+    assert "writable" in sink.check()
+    results = sink.send(items)
+    assert all(result.ok for result in results.values()), results
+    for item in items:
+        assert (tmp_path / "laptop" / item.session_id / item.rel_path).read_bytes() == Path(item.path).read_bytes()
+
+
+def test_ssh_sink_unreachable_host_is_unavailable(tmp_path):
+    if shutil.which("rsync") is None or shutil.which("ssh") is None:
+        pytest.skip("rsync or ssh is not available")
+    sink = SshSink({"name": "laptop", "type": "ssh", "target": "nobody@127.0.0.1:/tmp/x", "port": 9})
+    with pytest.raises(SinkUnavailable):
+        sink.send(make_items(tmp_path, 1))
+
+
+class BotApi(BaseHTTPRequestHandler):
+    """Answers like the Telegram Bot API for the calls the destination makes."""
+
+    calls: list[tuple[str, int, bytes]] = []
+    script: list[tuple[int, dict]] = []
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        method = self.path.rsplit("/", 1)[-1]
+        assert self.path.startswith(f"/bot{BOT_TOKEN}/")
+        type(self).calls.append((method, body.count(b'filename="'), body))
+        if type(self).script:
+            status, payload = type(self).script.pop(0)
+        elif method == "getMe":
+            status, payload = 200, {"ok": True, "result": {"username": "shots_bot"}}
+        elif method == "getChat":
+            status, payload = 200, {"ok": True, "result": {"type": "supergroup", "title": "Shots"}}
+        else:
+            status, payload = 200, {"ok": True, "result": {}}
+        data = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+@pytest.fixture()
+def bot_api():
+    BotApi.calls, BotApi.script = [], []
+    server = ThreadingHTTPServer(("127.0.0.1", 0), BotApi)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{server.server_address[1]}"
+    server.shutdown()
+    server.server_close()
+
+
+def telegram(api_base: str, **extra) -> TelegramSink:
+    options = {"name": "tg", "type": "telegram", "bot_token": BOT_TOKEN, "chat_id": "-1001234567890", "api_base": api_base}
+    options.update(extra)
+    assert validate_sink_options(options) == []
+    return TelegramSink(options)
+
+
+def test_telegram_groups_frames_into_albums_and_sends_docs_singly(tmp_path, bot_api):
+    items = make_items(tmp_path, 5)
+    doc_path = Path(items[0].session_dir) / "README.md"
+    doc_path.write_text("# bundle")
+    doc = Artifact(99, items[0].session_id, items[0].session_dir, "doc", "README.md", doc_path.stat().st_size,
+                   "x", 5000, "README.md of session")
+    sink = telegram(bot_api, group_size=4)
+    assert "shots_bot" in sink.check()
+    BotApi.calls.clear()
+    results = sink.send(items + [doc])
+    assert all(result.ok for result in results.values()) and len(results) == 6
+    assert [(method, files) for method, files, _ in BotApi.calls] == [
+        ("sendMediaGroup", 4), ("sendDocument", 1), ("sendDocument", 1),
+    ]
+    album = BotApi.calls[0][2]
+    assert b'"type": "document"' in album and b"attach://file0" in album and b"-1001234567890" in album
+
+
+def test_telegram_rate_limit_keeps_items_queued_and_pauses(tmp_path, bot_api):
+    items = make_items(tmp_path, 3)
+    sink = telegram(bot_api)
+    BotApi.script = [(429, {"ok": False, "error_code": 429, "description": "Too Many Requests: retry after 7",
+                            "parameters": {"retry_after": 7}})]
+    before = time.time() * 1000
+    assert sink.send(items) == {}
+    assert 6000 <= sink.resume_at_ms - before <= 8500
+
+
+def test_telegram_own_budget_defers_instead_of_hitting_the_limit(tmp_path, bot_api):
+    items = make_items(tmp_path, 5)
+    sink = telegram(bot_api, max_items_per_minute=3, group_size=10)
+    first = sink.send(items)
+    assert len(first) == 3 and all(result.ok for result in first.values())
+    assert sink.send(items[3:]) == {}
+    assert sink.resume_at_ms > time.time() * 1000 + 30_000
+
+
+def test_telegram_bad_chat_or_token_pauses_and_never_leaks_the_token(tmp_path, bot_api):
+    items = make_items(tmp_path, 1)
+    sink = telegram(bot_api)
+    BotApi.script = [(400, {"ok": False, "error_code": 400, "description": "Bad Request: chat not found"})]
+    with pytest.raises(SinkUnavailable):
+        sink.send(items)
+    BotApi.script = [(401, {"ok": False, "error_code": 401, "description": "Unauthorized"})]
+    with pytest.raises(SinkUnavailable) as caught:
+        sink.send(items)
+    assert BOT_TOKEN not in str(caught.value)
+    unreachable = telegram("http://127.0.0.1:9")
+    with pytest.raises(SinkUnavailable) as caught:
+        unreachable.send(items)
+    assert BOT_TOKEN not in str(caught.value)
+
+
+def test_telegram_rejected_file_is_isolated(tmp_path, bot_api):
+    items = make_items(tmp_path, 3)
+    sink = telegram(bot_api)
+    bad = {"ok": False, "error_code": 400, "description": "Bad Request: file must be non-empty"}
+    BotApi.script = [(400, bad), (200, {"ok": True, "result": {}}), (400, bad), (200, {"ok": True, "result": {}})]
+    results = sink.send(items)
+    assert [results[i].ok for i in (1, 2, 3)] == [True, False, True]
+    assert results[2].permanent
+
+
+def test_telegram_refuses_files_over_the_bot_limit(tmp_path, bot_api):
+    items = make_items(tmp_path, 1)
+    big = Artifact(1, items[0].session_id, items[0].session_dir, "frame", items[0].rel_path,
+                   51 * 1024 * 1024, "x", 1, "")
+    sink = telegram(bot_api)
+    # Size is checked against the queue record before anything is read or sent.
+    result = sink.send([big])[1]
+    assert not result.ok and result.permanent
+    assert BotApi.calls == []
+
+
+@pytest.fixture()
+def smtp_server():
+    controller_module = pytest.importorskip("aiosmtpd.controller")
+
+    class Collect:
+        def __init__(self):
+            self.messages = []
+
+        async def handle_DATA(self, server, session, envelope):
+            self.messages.append((envelope.mail_from, envelope.rcpt_tos, envelope.content))
+            return "250 OK"
+
+    import socket
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    handler = Collect()
+    controller = controller_module.Controller(handler, hostname="127.0.0.1", port=port, ready_timeout=10)
+    controller.start()
+    yield port, handler
+    controller.stop()
+
+
+def test_email_sink_batches_attachments_within_the_size_limit(tmp_path, smtp_server):
+    import email
+    from email import policy
+
+    port, handler = smtp_server
+    items = make_items(tmp_path, 4)
+    options = {
+        "name": "mail", "type": "email", "smtp_host": "127.0.0.1", "smtp_port": port, "security": "none",
+        "sender": "phone@example.com", "recipients": ["me@example.com"], "max_batch_mb": 1,
+    }
+    assert validate_sink_options(options) == []
+    sink = EmailSink(options)
+    assert "accepted" in sink.check()
+    sink._limit_bytes = items[0].bytes + items[1].bytes + 10
+    first = sink.send(items)
+    assert sorted(first) == [1, 2] and all(result.ok for result in first.values())
+    second = sink.send(items[2:])
+    assert sorted(second) == [3, 4]
+    assert len(handler.messages) == 2
+    sender, recipients, content = handler.messages[0]
+    assert sender == "phone@example.com" and recipients == ["me@example.com"]
+    message = email.message_from_bytes(content, policy=policy.default)
+    attachments = list(message.iter_attachments())
+    assert [a.get_filename() for a in attachments] == ["frames_f000001.jpg", "frames_f000002.jpg"]
+    assert attachments[0].get_payload(decode=True) == Path(items[0].path).read_bytes()
+    assert items[0].session_id in message["Subject"]
+
+
+@pytest.fixture()
+def refusing_smtp_server():
+    """A mail server that refuses one recipient, permanently or temporarily."""
+    controller_module = pytest.importorskip("aiosmtpd.controller")
+
+    class Refuse:
+        def __init__(self):
+            self.messages = []
+            self.code = "550 5.1.1 no such user"
+            self.refusing = True
+
+        async def handle_RCPT(self, server, session, envelope, address, rcpt_options):
+            if address == "bad@example.com" and self.refusing:
+                return self.code
+            envelope.rcpt_tos.append(address)
+            return "250 OK"
+
+        async def handle_DATA(self, server, session, envelope):
+            self.messages.append((envelope.mail_from, list(envelope.rcpt_tos), envelope.content))
+            return "250 OK"
+
+    import socket
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    handler = Refuse()
+    controller = controller_module.Controller(handler, hostname="127.0.0.1", port=port, ready_timeout=10)
+    controller.start()
+    yield port, handler
+    controller.stop()
+
+
+def test_email_sink_does_not_call_a_partial_refusal_delivered(tmp_path, refusing_smtp_server):
+    port, handler = refusing_smtp_server
+    items = make_items(tmp_path, 2)
+    sink = EmailSink({
+        "name": "mail", "type": "email", "smtp_host": "127.0.0.1", "smtp_port": port, "security": "none",
+        "sender": "phone@example.com", "recipients": ["me@example.com", "bad@example.com"], "max_batch_mb": 1,
+    })
+    results = sink.send(items)
+    assert sorted(results) == [1, 2]
+    for result in results.values():
+        assert not result.ok, "a refused recipient means the files did not reach everyone"
+        assert "bad@example.com" in result.error
+    assert handler.messages and handler.messages[0][1] == ["me@example.com"]
+
+
+def test_email_sink_retries_only_the_recipients_that_refused(tmp_path, refusing_smtp_server):
+    """A temporary refusal must not re-mail the recipients that already have the files."""
+    port, handler = refusing_smtp_server
+    handler.code = "452 4.2.2 mailbox full"
+    items = make_items(tmp_path, 1)
+    sink = EmailSink({
+        "name": "mail", "type": "email", "smtp_host": "127.0.0.1", "smtp_port": port, "security": "none",
+        "sender": "phone@example.com", "recipients": ["me@example.com", "bad@example.com"], "max_batch_mb": 1,
+    })
+    first = sink.send(items)
+    assert not first[1].ok and not first[1].permanent
+    assert handler.messages[0][1] == ["me@example.com"]
+
+    handler.refusing = False
+    handler.messages.clear()
+    retried = sink.send(items)
+    assert retried[1].ok
+    assert handler.messages[0][1] == ["bad@example.com"], "only the refused recipient is retried"
+
+    handler.messages.clear()
+    sink.send(make_items(tmp_path, 1, session="20260102-000000-abcd"))
+    assert handler.messages[-1][1] == ["me@example.com", "bad@example.com"], "the full list is used again"
+
+
+def test_email_sink_unreachable_server_is_unavailable(tmp_path):
+    sink = EmailSink({
+        "name": "mail", "type": "email", "smtp_host": "127.0.0.1", "smtp_port": 9, "security": "none",
+        "sender": "phone@example.com", "recipients": ["me@example.com"],
+    })
+    with pytest.raises(SinkUnavailable):
+        sink.send(make_items(tmp_path, 1))
+    with pytest.raises(SinkError):
+        sink.check()
+
+
+def test_build_sinks_skips_disabled_entries(tmp_path):
+    sinks = build_sinks([
+        {"name": "a", "type": "local", "path": str(tmp_path / "a")},
+        {"name": "b", "type": "local", "path": str(tmp_path / "b"), "enabled": False},
+        {"name": "c", "type": "local", "path": str(tmp_path / "c"), "kinds": ["doc"]},
+    ])
+    assert [sink.name for sink in sinks] == ["a", "c"]
+    assert sinks[1].accepts("doc") and not sinks[1].accepts("frame")
