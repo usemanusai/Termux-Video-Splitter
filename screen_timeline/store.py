@@ -286,11 +286,12 @@ class Store:
             attempts = (int(row["attempts"]) if row else 0) + 1
             delay = retry_after_s if retry_after_s is not None else retry_delay_s(attempts)
             self._db.execute(
-                "UPDATE deliveries SET attempts=?, next_attempt_ms=?, last_error=?, pending_state=?, updated_ms=?"
+                "UPDATE deliveries SET attempts=?, next_attempt_ms=?, last_error=?,"
+                " pending_state=CASE WHEN ?='' THEN pending_state ELSE ? END, updated_ms=?"
                 " WHERE artifact_id=? AND sink=?",
                 (
-                    attempts, stamp + int(delay * 1000), error[:500], pending_state[:16384], stamp,
-                    artifact_id, sink,
+                    attempts, stamp + int(delay * 1000), error[:500], pending_state,
+                    pending_state, stamp, artifact_id, sink,
                 ),
             )
 

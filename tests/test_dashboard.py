@@ -686,6 +686,24 @@ def test_non_finite_counts_cannot_break_the_library(server, tmp_path):
     assert status == 200
 
 
+def test_huge_integer_counts_cannot_break_the_library(server, tmp_path):
+    """A count with more digits than a float can hold is still just a count."""
+    root = _server_root()
+    source = record_session(tmp_path / "huge", "20260143-070000-rrrr")
+    manifest_path = source / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["counts"]["state_frames"] = int("1" + "0" * 400)
+    manifest["counts"]["touches"] = 1e309  # parses to infinity
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    shutil.copytree(source, root / "20260143-070000-rrrr")
+
+    status, page = get(_base_url() + "/")
+    assert status == 200, "the library renders with unrepresentable counts"
+    assert "20260143-070000-rrrr" in page
+    status, document = get(_base_url() + "/api/session/20260143-070000-rrrr/skill")
+    assert status == 200
+
+
 def test_a_browser_style_multipart_upload_lands(server, tmp_path):
     root, base = server
     source = record_session(tmp_path / "third", "20260105-130000-aabb")

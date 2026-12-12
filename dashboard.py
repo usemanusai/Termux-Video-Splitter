@@ -66,7 +66,11 @@ def as_number(value: object, default: float = 0.0) -> float:
     """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return default
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        # An integer literal with more digits than a float can hold.
+        return default
     return number if math.isfinite(number) else default
 
 
@@ -79,6 +83,9 @@ def as_int(value: object, default: int = 0) -> int:
     """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return default
+    if isinstance(value, int):
+        # Already exact: a literal with hundreds of digits must survive.
+        return value
     number = float(value)
     return int(number) if math.isfinite(number) else default
 

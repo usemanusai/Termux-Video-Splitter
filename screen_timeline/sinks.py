@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import logging
 import mimetypes
 import os
 import re
@@ -40,6 +41,8 @@ from pathlib import Path
 from typing import Any
 
 from .store import Artifact
+
+log = logging.getLogger("screen_timeline.sinks")
 
 SECRET_OPTIONS = frozenset({"bot_token", "password", "token"})
 KINDS = ("frame", "doc")
@@ -890,7 +893,7 @@ class EmailSink(Sink):
             address.strip() for address in addresses.split(",") if address.strip() and _EMAIL.match(address.strip())
         )
 
-    def _seed_pending(self, items: list[Artifact]) -> None:
+    def _seed_pending(self, items: list[Artifact], sink_name: str = "") -> None:
         """Restore the waiting sets of items this sink has not seen since a restart.
 
         The structured state written with the last retry is the source of
@@ -906,7 +909,16 @@ class EmailSink(Sink):
                 try:
                     data = json.loads(item.pending_state)
                 except ValueError:
-                    data = None
+                    # The state is present but unreadable. Guessing from the
+                    # truncated diagnostic could seed a partial set and mark
+                    # the item done while recipients were missed, so it is
+                    # left alone: the next attempt goes to everyone, which
+                    # duplicates instead of losing.
+                    log.warning(
+                        "unreadable delivery state for %s at %s; retrying to every recipient",
+                        item.rel_path, sink_name,
+                    )
+                    continue
                 if isinstance(data, dict) and isinstance(data.get("refused_recipients"), list):
                     refused = frozenset(
                         address for address in data["refused_recipients"]
@@ -969,7 +981,7 @@ class EmailSink(Sink):
         return client
 
     def send(self, items: list[Artifact]) -> dict[int, Result]:
-        self._seed_pending(items)
+        self._seed_pending(items, str(self.options.get("name", "")))
         results: dict[int, Result] = {}
         chosen: list[Artifact] = []
         total = 0
@@ -1004,9 +1016,14 @@ class EmailSink(Sink):
                 # One group failing must not throw away the verdicts the
                 # groups before it already earned: those items were sent and
                 # must not be mailed to everyone again on the next attempt.
+                # The waiting set travels with the result, so a restart
+                # cannot widen it back to everyone.
                 for item in group:
                     self._pending[item.id] = frozenset(addresses)
-                    results[item.id] = Result(False, str(error), retry_after_s=error.retry_after_s)
+                    results[item.id] = Result(
+                        False, str(error), retry_after_s=error.retry_after_s,
+                        state={"refused_recipients": sorted(addresses)},
+                    )
         return results
 
     def _send_group(self, session_id: str, group: list[Artifact], addresses: list[str], total: int) -> dict[int, Result]:
