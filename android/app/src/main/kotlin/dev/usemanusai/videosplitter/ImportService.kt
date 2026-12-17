@@ -1,0 +1,464 @@
+package dev.usemanusai.videosplitter
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.ImageReader
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.net.Uri
+import android.os.Build
+import android.os.IBinder
+import android.provider.DocumentsContract
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import dev.usemanusai.videosplitter.recon.VisionAnalysis
+import dev.usemanusai.videosplitter.timeline.DetectionConfig
+import dev.usemanusai.videosplitter.timeline.FrameChangeDetector
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Runs existing media through the exact same pipeline as live capture: a
+ * change detector decides which frames are kept, every kept frame is OCR'd
+ * (and optionally vision-translated), and on completion the bundle gets the
+ * full reconstruction, clone spec included.
+ *
+ * Two import modes:
+ *  - a video file of any format the device decodes, sampled by change
+ *    detection rather than blindly every N seconds
+ *  - a folder tree of screenshots, ordered by file modification time
+ */
+class ImportService : Service() {
+
+    private val recognizer by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
+    private var writer: SessionWriter? = null
+    private var detector: FrameChangeDetector? = null
+    private var visionClient: OpenAiVisionClient? = null
+    private var visionExecutor: java.util.concurrent.ExecutorService? = null
+    private val ocrPending = AtomicInteger(0)
+    private val visionPending = AtomicInteger(0)
+    private val packed = ImageFrames.Packed()
+    private var screenW = 0
+    private var screenH = 0
+    private var startedAt = 0L
+    @Volatile
+    private var cancelled = false
+    @Volatile
+    private var running = false
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_IMPORT_VIDEO -> {
+                val uri = intent.getParcelableExtra<Uri>(EXTRA_URI)
+                if (uri != null && !running) startImport("import:video", uri, isVideo = true)
+            }
+            ACTION_IMPORT_FOLDER -> {
+                val uri = intent.getParcelableExtra<Uri>(EXTRA_URI)
+                if (uri != null && !running) startImport("import:screens", uri, isVideo = false)
+            }
+            ACTION_STOP -> {
+                cancelled = true
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun startImport(source: String, uri: Uri, isVideo: Boolean) {
+        running = true
+        cancelled = false
+        startImportForeground()
+        val prefs = VisionPrefs.load(this)
+        if (prefs.enabled && prefs.apiKey.isNotBlank()) {
+            visionClient = OpenAiVisionClient(prefs.baseUrl, prefs.apiKey, prefs.model)
+            visionExecutor = Executors.newSingleThreadExecutor()
+        }
+        val sessionId = SessionIds.newId() + "-import"
+        val sessionWriter = SessionWriter(
+            importDir().resolve(sessionId), settleMs = 400, burstIntervalMs = 1000,
+            visionModel = if (prefs.enabled && prefs.apiKey.isNotBlank()) prefs.model else null,
+            source = source,
+        )
+        writer = sessionWriter
+        startedAt = System.currentTimeMillis()
+        Thread {
+            try {
+                if (isVideo) importVideo(uri, sessionWriter) else importFolder(uri, sessionWriter)
+            } catch (t: Throwable) {
+                status("Import failed: ${t.message}")
+            }
+            finalizeImport(sessionWriter)
+        }.start()
+    }
+
+    // ---- video import -----------------------------------------------------
+
+    private fun importVideo(uri: Uri, sessionWriter: SessionWriter) {
+        val extractor = MediaExtractor()
+        var codec: MediaCodec? = null
+        var reader: ImageReader? = null
+        try {
+            extractor.setDataSource(applicationContext, uri, null)
+            var track = -1
+            var format: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val candidate = extractor.getTrackFormat(i)
+                if (candidate.getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true) {
+                    track = i
+                    format = candidate
+                    break
+                }
+            }
+            if (track < 0 || format == null) {
+                status("Import failed: no video track in that file")
+                return
+            }
+            extractor.selectTrack(track)
+            val mime = format.getString(MediaFormat.KEY_MIME)!!
+            val width = format.getInteger(MediaFormat.KEY_WIDTH)
+            val height = format.getInteger(MediaFormat.KEY_HEIGHT)
+            screenW = width
+            screenH = height
+            sessionWriter.begin(startedAt, width, height)
+
+            reader = ImageReader.newInstance(width, height, android.graphics.PixelFormat.RGBA_8888, 3)
+            val decoder = MediaCodec.createDecoderByType(mime)
+            codec = decoder
+            decoder.configure(format, reader.surface, null, 0)
+            decoder.start()
+            status("Importing video (${width}x${height}, $mime)…")
+
+            val info = MediaCodec.BufferInfo()
+            var inputDone = false
+            var outputDone = false
+            var nextSampleUs = -1L
+            val intervalUs = 1_000_000L // sample candidate frames once per second
+            while (!outputDone && !cancelled) {
+                if (!inputDone) {
+                    val inIdx = decoder.dequeueInputBuffer(10_000)
+                    if (inIdx >= 0) {
+                        val inputBuffer = decoder.getInputBuffer(inIdx)!!
+                        val size = extractor.readSampleData(inputBuffer, 0)
+                        if (size < 0) {
+                            decoder.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputDone = true
+                        } else {
+                            decoder.queueInputBuffer(inIdx, 0, size, extractor.sampleTime, 0)
+                            extractor.advance()
+                        }
+                    }
+                }
+                val outIdx = decoder.dequeueOutputBuffer(info, 10_000)
+                when {
+                    outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> Unit
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> Unit
+                    outIdx >= 0 -> {
+                        val ptsUs = info.presentationTimeUs
+                        val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                        val due = !isConfig && info.size > 0 && (nextSampleUs < 0 || ptsUs >= nextSampleUs)
+                        if (due) {
+                            nextSampleUs = ptsUs + intervalUs
+                            decoder.releaseOutputBuffer(outIdx, true)
+                            val image = awaitImage(reader, 200)
+                            if (image != null) {
+                                try {
+                                    processFrame(ImageFrames.toBitmap(image, packed), startedAt + ptsUs / 1000, sessionWriter)
+                                } finally {
+                                    image.close()
+                                }
+                            }
+                        } else {
+                            decoder.releaseOutputBuffer(outIdx, false)
+                        }
+                        if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outputDone = true
+                    }
+                }
+            }
+            if (cancelled) status("Import cancelled")
+        } finally {
+            try {
+                codec?.stop()
+            } catch (_: Throwable) {
+            }
+            try {
+                codec?.release()
+            } catch (_: Throwable) {
+            }
+            try {
+                extractor.release()
+            } catch (_: Throwable) {
+            }
+            try {
+                reader?.close()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun awaitImage(reader: ImageReader, timeoutMs: Long): android.media.Image? {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            reader.acquireLatestImage()?.let { return it }
+            Thread.sleep(5)
+        }
+        return null
+    }
+
+    // ---- screenshot folder import -----------------------------------------
+
+    private fun importFolder(treeUri: Uri, sessionWriter: SessionWriter) {
+        val entries = mutableListOf<Entry>()
+        collectImages(treeUri, DocumentsContract.getTreeDocumentId(treeUri), entries, depth = 0)
+        entries.sortWith(compareBy({ it.lastModified }, { it.name }))
+        status("Importing ${entries.size} screenshots…")
+        var began = false
+        var lastTMs = 0L
+        for (entry in entries) {
+            if (cancelled) break
+            val documentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, entry.documentId)
+            val bitmap = try {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                contentResolver.openInputStream(documentUri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+                if (bounds.outWidth <= 0) {
+                    status("Skipped ${entry.name}: not a decodable image")
+                    null
+                } else {
+                    val options = BitmapFactory.Options().apply {
+                        inSampleSize = sampleSizeFor(bounds.outWidth, bounds.outHeight)
+                    }
+                    contentResolver.openInputStream(documentUri)?.use { BitmapFactory.decodeStream(it, null, options) }
+                }
+            } catch (t: Throwable) {
+                status("Skipped ${entry.name}: ${t.message}")
+                null
+            } ?: continue
+            try {
+                if (!began) {
+                    screenW = bitmap.width
+                    screenH = bitmap.height
+                    sessionWriter.begin(startedAt, screenW, screenH)
+                    began = true
+                }
+                // File mtimes can collide or arrive out of order; timestamps
+                // must be strictly increasing for the timeline to make sense.
+                val tMs = maxOf(entry.lastModified, lastTMs + 1)
+                lastTMs = tMs
+                processFrame(bitmap, tMs, sessionWriter)
+            } finally {
+                bitmap.recycle()
+            }
+        }
+    }
+
+    private data class Entry(
+        val documentId: String,
+        val name: String,
+        val mime: String,
+        val lastModified: Long,
+    )
+
+    private fun collectImages(treeUri: Uri, parentDocId: String, out: MutableList<Entry>, depth: Int) {
+        if (depth > 8 || cancelled) return
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+        )
+        contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+            while (cursor.moveToNext()) {
+                val name = cursor.getString(cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)) ?: continue
+                val mime = cursor.getString(cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)) ?: ""
+                val docId = cursor.getString(cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID))
+                if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                    collectImages(treeUri, docId, out, depth + 1)
+                    continue
+                }
+                val isImage = mime.startsWith("image/") ||
+                    name.lowercase().endsWith(".jpg") || name.lowercase().endsWith(".jpeg") ||
+                    name.lowercase().endsWith(".png") || name.lowercase().endsWith(".webp")
+                if (!isImage) continue
+                val lastModified = cursor.getLong(cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_LAST_MODIFIED))
+                out += Entry(docId, name, mime, lastModified)
+            }
+        }
+    }
+
+    private fun sampleSizeFor(width: Int, height: Int): Int {
+        if (width <= 0 || height <= 0) return 1
+        var sample = 1
+        while (width / (sample * 2) >= 720 || height / (sample * 2) >= 720) sample *= 2
+        return sample
+    }
+
+    // ---- shared frame pipeline (same semantics as live capture) -----------
+
+    private fun processFrame(bitmap: Bitmap, tMs: Long, sessionWriter: SessionWriter) {
+        val signature = Signature.from(bitmap)
+        when (val decision = detector().onFrame(tMs, signature)) {
+            is FrameChangeDetector.Decision.State -> storeFrame(bitmap, tMs, "state", sessionWriter)
+            is FrameChangeDetector.Decision.Sample -> storeFrame(bitmap, tMs, "sample", sessionWriter)
+            is FrameChangeDetector.Decision.Return -> {
+                sessionWriter.writeReturn(tMs, decision.sameAsFrameId, decision.awayMs)
+                for (frameId in detector().retractTransient(decision.sameAsFrameId, tMs)) {
+                    sessionWriter.dropTransient(tMs, frameId, decision.sameAsFrameId)
+                }
+            }
+            is FrameChangeDetector.Decision.Noise -> Unit
+        }
+        if (sessionWriter.framesDir.listFiles()?.size != null) {
+            status("Importing… ${sessionWriter.countsSummary()}")
+        }
+    }
+
+    private fun detector(): FrameChangeDetector {
+        detector?.let { return it }
+        return FrameChangeDetector(DetectionConfig(settleMs = 400, burstIntervalMs = 1000)).also { detector = it }
+    }
+
+    private fun storeFrame(bitmap: Bitmap, tMs: Long, frameClass: String, sessionWriter: SessionWriter) {
+        val record = sessionWriter.writeFrame(bitmap, tMs, frameClass)
+        val copy = bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: return
+        ocrPending.incrementAndGet()
+        recognizer.process(InputImage.fromBitmap(copy, 0))
+            .addOnSuccessListener { text ->
+                sessionWriter.writeOcr(record.id, text.text)
+                val lines = text.textBlocks.flatMap { block ->
+                    block.lines.mapNotNull { line ->
+                        val box = line.boundingBox ?: return@mapNotNull null
+                        dev.usemanusai.videosplitter.recon.OcrLineBox(
+                            text = line.text, x = box.left, y = box.top,
+                            width = box.width(), height = box.height(),
+                        )
+                    }
+                }
+                sessionWriter.writeOcrLayout(record.id, dev.usemanusai.videosplitter.recon.OcrLayout(screenW, screenH, lines))
+            }
+            .addOnFailureListener { status("OCR failed for ${record.id}: ${it.message}") }
+            .addOnCompleteListener {
+                ocrPending.decrementAndGet()
+                copy.recycle()
+            }
+        val client = visionClient
+        val executor = visionExecutor
+        if (client != null && executor != null) {
+            if (visionPending.get() >= CaptureService.VISION_QUEUE_LIMIT) {
+                sessionWriter.writeVision(record.id, VisionAnalysis(error = "vision queue full; frame kept as OCR-only"))
+            } else {
+                val jpeg = ByteArrayOutputStream().use { out ->
+                    bitmap.compress(Bitmap.CompressFormat.JPEG, 70, out)
+                    out.toByteArray()
+                }
+                val pending = visionPending
+                pending.incrementAndGet()
+                executor.submit {
+                    try {
+                        val decoded = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
+                        val analysis = if (decoded != null) {
+                            try {
+                                client.analyze(decoded)
+                            } finally {
+                                decoded.recycle()
+                            }
+                        } else {
+                            VisionAnalysis(error = "queued frame could not be decoded")
+                        }
+                        sessionWriter.writeVision(record.id, analysis)
+                    } catch (t: Throwable) {
+                        sessionWriter.writeVision(record.id, VisionAnalysis(error = "vision task failed: ${t.message}"))
+                    } finally {
+                        pending.decrementAndGet()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun finalizeImport(sessionWriter: SessionWriter) {
+        val endMs = System.currentTimeMillis()
+        try {
+            sessionWriter.finish(endMs, if (cancelled) "import cancelled" else "import finished") {
+                val deadline = System.currentTimeMillis() + 120_000
+                while ((ocrPending.get() > 0 || visionPending.get() > 0) && System.currentTimeMillis() < deadline) {
+                    Thread.sleep(200)
+                }
+            }
+            val client = visionClient
+            if (client != null && !cancelled) {
+                try {
+                    val spec = CloneSpecSynthesizer.synthesize(
+                        client,
+                        File(sessionWriter.dir, "RECONSTRUCTION.md").readText(),
+                        File(sessionWriter.dir, "agent_trace.jsonl").readText(),
+                    )
+                    File(sessionWriter.dir, "CLONE_SPEC.md").writeText(spec)
+                } catch (t: Throwable) {
+                    status("Clone-spec synthesis failed: ${t.message}")
+                }
+            }
+            status("Bundle written: ${sessionWriter.dir.name}")
+        } catch (t: Throwable) {
+            status("Finalize failed: ${t.message}")
+        } finally {
+            visionExecutor?.shutdownNow()
+            writer = null
+            running = false
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            sendBroadcast(Intent(ACTION_BUNDLE_WRITTEN).setPackage(packageName))
+            stopSelf()
+        }
+    }
+
+    private fun importDir() =
+        getExternalFilesDir(null)?.resolve("sessions")?.apply { mkdirs() }
+            ?: getDir("sessions", android.content.Context.MODE_PRIVATE)
+
+    private fun startImportForeground() {
+        val manager = getSystemService(NotificationManager::class.java)
+        if (Build.VERSION.SDK_INT >= 26) {
+            manager.createNotificationChannel(
+                NotificationChannel(CHANNEL_ID, "Import", NotificationManager.IMPORTANCE_LOW),
+            )
+        }
+        val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("Screen Timeline import")
+            .setContentText("Running media through the screen-timeline pipeline.")
+            .setSmallIcon(android.R.drawable.ic_menu_gallery)
+            .setOngoing(true)
+            .build()
+        ServiceCompat.startForeground(
+            this, NOTIFICATION_ID, notification,
+            if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC else 0,
+        )
+    }
+
+    private fun status(text: String) {
+        CaptureService.lastStatus = text
+        sendBroadcast(Intent(ACTION_STATUS).setPackage(packageName).putExtra(CaptureService.EXTRA_STATUS, text))
+    }
+
+    companion object {
+        const val ACTION_IMPORT_VIDEO = "dev.usemanusai.videosplitter.IMPORT_VIDEO"
+        const val ACTION_IMPORT_FOLDER = "dev.usemanusai.videosplitter.IMPORT_FOLDER"
+        const val ACTION_STOP = "dev.usemanusai.videosplitter.IMPORT_STOP"
+        const val ACTION_STATUS = "dev.usemanusai.videosplitter.IMPORT_STATUS"
+        const val ACTION_BUNDLE_WRITTEN = "dev.usemanusai.videosplitter.IMPORT_BUNDLE_WRITTEN"
+        const val EXTRA_URI = "uri"
+        const val CHANNEL_ID = "import"
+        const val NOTIFICATION_ID = 42
+    }
+}

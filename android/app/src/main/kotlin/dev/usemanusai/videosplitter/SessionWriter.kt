@@ -28,6 +28,7 @@ class SessionWriter(
     private val settleMs: Long,
     private val burstIntervalMs: Long,
     private val visionModel: String? = null,
+    private val source: String = "live",
 ) {
     val framesDir = dir.resolve("frames").apply { mkdirs() }
     private val ocrDir = dir.resolve("ocr").apply { mkdirs() }
@@ -269,9 +270,9 @@ class SessionWriter(
         )
         val manifest = linkedMapOf<String, Any?>(
             "session_id" to sessionId,
-            "source" to "live",
+            "source" to source,
             "app" to "termux-video-splitter-apk",
-            "app_version" to "1.3.1",
+            "app_version" to "1.4.0",
             "started_ms" to 0,
             "started" to Times.iso(startedMs),
             "ended_ms" to endMs - startedMs,

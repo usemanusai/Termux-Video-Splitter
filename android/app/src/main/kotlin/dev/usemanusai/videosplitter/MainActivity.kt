@@ -25,8 +25,33 @@ class MainActivity : AppCompatActivity() {
     private val stateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             status.text = intent.getStringExtra(CaptureService.EXTRA_STATUS) ?: status.text
-            if (intent.action == CaptureService.ACTION_BUNDLE_WRITTEN) refreshSessions()
+            if (intent.action == CaptureService.ACTION_BUNDLE_WRITTEN ||
+                intent.action == ImportService.ACTION_BUNDLE_WRITTEN
+            ) {
+                refreshSessions()
+            }
         }
+    }
+
+    private val importVideoPicker = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? -> uri?.let { launchImport(ImportService.ACTION_IMPORT_VIDEO, it, persist = false) } }
+
+    private val importFolderPicker = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree(),
+    ) { uri: Uri? -> uri?.let { launchImport(ImportService.ACTION_IMPORT_FOLDER, it, persist = true) } }
+
+    private fun launchImport(action: String, uri: Uri, persist: Boolean) {
+        if (persist) {
+            contentResolver.takePersistableUriPermission(
+                uri, Intent.FLAG_GRANT_READ_URI_PERMISSION,
+            )
+        }
+        val intent = Intent(this, ImportService::class.java)
+            .setAction(action)
+            .putExtra(ImportService.EXTRA_URI, uri)
+        if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent) else startService(intent)
+        status.text = "Import started…"
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -38,6 +63,14 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.start).setOnClickListener { startCapture() }
         findViewById<Button>(R.id.stop).setOnClickListener {
             startService(Intent(this, CaptureService::class.java).setAction(CaptureService.ACTION_STOP))
+        }
+
+        findViewById<Button>(R.id.import_video).setOnClickListener {
+            importVideoPicker.launch(arrayOf("video/*"))
+        }
+
+        findViewById<Button>(R.id.import_folder).setOnClickListener {
+            importFolderPicker.launch(null)
         }
 
         findViewById<Button>(R.id.vision_settings).setOnClickListener {
@@ -57,6 +90,8 @@ class MainActivity : AppCompatActivity() {
         registerReceiver(stateReceiver, IntentFilter().apply {
             addAction(CaptureService.ACTION_STATUS)
             addAction(CaptureService.ACTION_BUNDLE_WRITTEN)
+            addAction(ImportService.ACTION_STATUS)
+            addAction(ImportService.ACTION_BUNDLE_WRITTEN)
         }, if (Build.VERSION.SDK_INT >= 33) Context.RECEIVER_NOT_EXPORTED else 0)
     }
 

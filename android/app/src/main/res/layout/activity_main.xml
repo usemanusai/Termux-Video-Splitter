@@ -30,6 +30,18 @@
             android:text="@string/stop_recording" />
 
         <Button
+            android:id="@+id/import_video"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Import video…" />
+
+        <Button
+            android:id="@+id/import_folder"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Import screenshot folder…" />
+
+        <Button
             android:id="@+id/vision_settings"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
