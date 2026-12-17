@@ -62,13 +62,14 @@ class ImportService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_IMPORT_VIDEO -> {
-                val uri = intent.getParcelableExtra<Uri>(EXTRA_URI)
-                if (uri != null) startImport("import:video", uri, isVideo = true)
-            }
-            ACTION_IMPORT_FOLDER -> {
-                val uri = intent.getParcelableExtra<Uri>(EXTRA_URI)
-                if (uri != null) startImport("import:screens", uri, isVideo = false)
+            ACTION_IMPORT_VIDEO, ACTION_IMPORT_FOLDER -> {
+                // A startForegroundService delivery must always be answered
+                // with startForeground — even when the command turns out to
+                // be a duplicate we ignore — or Android crashes the app.
+                startImportForeground()
+                val uri = intent.getParcelableExtra<Uri>(EXTRA_URI) ?: return START_NOT_STICKY
+                val isVideo = intent.action == ACTION_IMPORT_VIDEO
+                startImport(if (isVideo) "import:video" else "import:screens", uri, isVideo)
             }
             ACTION_STOP -> {
                 cancelled = true
@@ -84,7 +85,7 @@ class ImportService : Service() {
             status("An import is already running — stop it first or wait for it to finish")
             return
         }
-        startImportForeground()
+        cancelled = false
         val prefs = VisionPrefs.load(this)
         if (prefs.enabled && prefs.apiKey.isNotBlank()) {
             visionClient = OpenAiVisionClient(prefs.baseUrl, prefs.apiKey, prefs.model)
@@ -98,13 +99,15 @@ class ImportService : Service() {
         )
         writer = sessionWriter
         startedAt = System.currentTimeMillis()
+        var failure: String? = null
         Thread {
             try {
                 if (isVideo) importVideo(uri, sessionWriter) else importFolder(uri, sessionWriter)
             } catch (t: Throwable) {
-                status("Import failed: ${t.message}")
+                failure = t.message ?: t.javaClass.simpleName
+                status("Import failed: $failure")
             }
-            finalizeImport(sessionWriter)
+            finalizeImport(sessionWriter, failure)
         }.start()
     }
 
@@ -235,12 +238,20 @@ class ImportService : Service() {
             return
         }
         // The session's time origin is the oldest screenshot, so file mtimes
-        // become non-negative offsets on the timeline.
-        startedAt = entries.first().lastModified
+        // become non-negative offsets on the timeline. Files with unknown
+        // (zero or negative) mtimes get synthetic sequential times instead of
+        // dragging the origin to the Unix epoch.
+        val sanitized = if (entries.any { it.lastModified <= 0 }) {
+            val base = System.currentTimeMillis() - entries.size * 1000L
+            entries.mapIndexed { index, entry -> entry to base + index * 1000L }
+        } else {
+            entries.map { it to it.lastModified }
+        }
+        startedAt = sanitized.minOf { it.second }
         status("Importing ${entries.size} screenshots…")
         var began = false
         var lastTMs = 0L
-        for (entry in entries) {
+        for ((entry, tMs) in sanitized) {
             if (cancelled) break
             val documentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, entry.documentId)
             val bitmap = try {
@@ -268,10 +279,11 @@ class ImportService : Service() {
                 }
                 // File mtimes can collide or arrive out of order; timestamps
                 // must be strictly increasing for the timeline to make sense.
-                val tMs = maxOf(entry.lastModified, lastTMs + 1)
-                lastTMs = tMs
-                lastFrameMs = tMs
-                processFrame(bitmap, tMs, sessionWriter)
+                // Synthetic or colliding times are forced strictly increasing.
+                val stamped = maxOf(tMs, lastTMs + 1)
+                lastTMs = stamped
+                lastFrameMs = stamped
+                processFrame(bitmap, stamped, sessionWriter)
             } finally {
                 bitmap.recycle()
             }
@@ -401,16 +413,21 @@ class ImportService : Service() {
         }
     }
 
-    private fun finalizeImport(sessionWriter: SessionWriter) {
+    private fun finalizeImport(sessionWriter: SessionWriter, failure: String?) {
         try {
             if (!sessionWriter.began) {
                 // Nothing was ever decoded: no bundle, no epoch-stamped manifest.
                 sessionWriter.dir.deleteRecursively()
-                status("Import failed before any frame was processed; nothing written")
+                // The specific failure status is already showing; leave it.
                 return
             }
+            val endReason = when {
+                failure != null -> "import failed: $failure"
+                cancelled -> "import cancelled"
+                else -> "import finished"
+            }
             val endMs = maxOf(lastFrameMs, sessionWriter.beganAt + 1000)
-            sessionWriter.finish(endMs, if (cancelled) "import cancelled" else "import finished") {
+            sessionWriter.finish(endMs, endReason) {
                 val deadline = System.currentTimeMillis() + 120_000
                 while ((ocrPending.get() > 0 || visionPending.get() > 0) && System.currentTimeMillis() < deadline) {
                     Thread.sleep(200)
@@ -429,7 +446,7 @@ class ImportService : Service() {
                     status("Clone-spec synthesis failed: ${t.message}")
                 }
             }
-            status("Bundle written: ${sessionWriter.dir.name}")
+            if (failure == null) status("Bundle written: ${sessionWriter.dir.name}")
         } catch (t: Throwable) {
             status("Finalize failed: ${t.message}")
         } finally {
