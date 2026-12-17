@@ -61,8 +61,8 @@ class CaptureService : Service() {
         when (intent?.action) {
             ACTION_START -> {
                 val data = intent.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
-                val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, -1)
-                if (data != null && resultCode != -1 && !running) startCapture(resultCode, data)
+                val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Int.MIN_VALUE)
+                if (data != null && resultCode != Int.MIN_VALUE && !running) startCapture(resultCode, data)
             }
             ACTION_STOP -> stopCapture("stopped by user")
             else -> Unit
@@ -135,13 +135,15 @@ class CaptureService : Service() {
                 ?: ByteBuffer.allocateDirect(packedSize).also { packedBuffer = it }
             packed.clear().limit(packedSize)
             if (rowStride == width * pixelStride) {
-                buffer.rewind()
+                buffer.clear()
                 buffer.limit(minOf(buffer.capacity(), packedSize))
                 packed.put(buffer)
             } else {
                 for (row in 0 until height) {
-                    buffer.position(row * rowStride)
+                    // Raise the limit before moving the position: a padded
+                    // row stride puts later row offsets past the old limit.
                     buffer.limit(row * rowStride + width * pixelStride)
+                    buffer.position(row * rowStride)
                     packed.put(buffer)
                 }
             }

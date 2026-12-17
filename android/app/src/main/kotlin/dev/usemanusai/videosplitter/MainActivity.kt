@@ -104,7 +104,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun shareBundle(dir: File) {
-        val zip = File(cacheDir, "${dir.name}.zip")
+        val exportDir = File(cacheDir, "exports").apply { mkdirs() }
+        val zip = File(exportDir, "${dir.name}.zip")
         ZipUtil.zipDirectory(dir, zip)
         val uri: Uri = FileProvider.getUriForFile(this, "$packageName.files", zip)
         val send = Intent(Intent.ACTION_SEND).apply {

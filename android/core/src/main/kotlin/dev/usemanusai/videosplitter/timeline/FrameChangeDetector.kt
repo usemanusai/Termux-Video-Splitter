@@ -58,8 +58,11 @@ class FrameChangeDetector(
     private var lastSeenTMs = 0L
     private var lastChangeTMs = 0L
     private var excursionStartTMs = 0L
+    private var stillSinceTMs = 0L
     private var changing = false
     private var lastSampleTMs = 0L
+    private var departedFrom: String? = null
+    private var departedAtMs = 0L
 
     /** Frame ids stored so far, oldest first. */
     val stored: List<StoredFrame> get() = anchors.toList()
@@ -85,15 +88,19 @@ class FrameChangeDetector(
         if (diff < config.noiseRatio) {
             // The screen is effectively still.
             if (changing) {
+                // A change was in progress: only settle once the screen has
+                // stood still for the configured settling interval.
+                if (stillSinceTMs == 0L) stillSinceTMs = tMs
+                if (tMs - stillSinceTMs < config.settleMs) return Decision.Noise(tMs)
                 // A change was in progress and has now settled: keep a state,
                 // unless the settled screen is one we already had before the
                 // excursion began, which makes it a return instead.
                 changing = false
                 val match = matchAnchor(signature)
                 if (match != null && match.tMs <= excursionStartTMs) {
-                    return Decision.Return(tMs, match.frameId, awayMs = tMs - match.tMs)
+                    return Decision.Return(tMs, match.frameId, awayMs = tMs - departureMs(match.frameId))
                 }
-                return store(tMs, "state", stillMs = tMs - lastChangeTMs)
+                return store(tMs, "state", stillMs = tMs - stillSinceTMs)
             }
             return Decision.Noise(tMs)
         }
@@ -106,12 +113,16 @@ class FrameChangeDetector(
         // The screen genuinely changed. If it now matches a screen we already
         // stored, this is a return to that screen, not new content.
         matchAnchor(signature)?.let { anchor ->
+            val awayMs = tMs - departureMs(anchor.frameId)
             changing = false
-            return Decision.Return(tMs, anchor.frameId, awayMs = tMs - anchor.tMs)
+            return Decision.Return(tMs, anchor.frameId, awayMs = awayMs)
         }
         if (!changing) {
             changing = true
             excursionStartTMs = tMs
+            stillSinceTMs = 0L
+            departedFrom = anchors.lastOrNull()?.frameId
+            departedAtMs = tMs
         }
         lastChangeTMs = tMs
         if (tMs - excursionStartTMs >= config.burstIntervalMs && tMs - lastSampleTMs >= config.burstIntervalMs) {
@@ -131,13 +142,21 @@ class FrameChangeDetector(
         val anchor = anchors.firstOrNull { it.frameId == returnedToFrameId } ?: return emptyList()
         val excursion = anchors.filter { it.tMs > anchor.tMs }
         if (excursion.isEmpty()) return emptyList()
-        return if (tMs - anchor.tMs <= config.transientMaxMs) {
+        return if (tMs - departureMs(returnedToFrameId) <= config.transientMaxMs) {
             anchors.removeAll(excursion)
             excursion.map { it.frameId }
         } else {
             emptyList()
         }
     }
+
+    /** When the screen actually left [frameId], as far as this detector knows. */
+    private fun departureMs(frameId: String): Long =
+        if (departedFrom == frameId) departedAtMs else {
+            // No departure was observed for this frame in the current
+            // excursion window; the stored timestamp is the honest fallback.
+            anchors.firstOrNull { it.frameId == frameId }?.tMs ?: 0L
+        }
 
     private fun store(tMs: Long, frameClass: String, stillMs: Long = 0): Decision {
         val signature = lastSeen ?: return Decision.Noise(tMs)

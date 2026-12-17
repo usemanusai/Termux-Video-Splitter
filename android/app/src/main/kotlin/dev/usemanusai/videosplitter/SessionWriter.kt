@@ -1,24 +1,26 @@
 package dev.usemanusai.videosplitter
 
-import android.os.Build
 import dev.usemanusai.videosplitter.recon.AgentReconstructor
 import dev.usemanusai.videosplitter.recon.FrameRecord
 import dev.usemanusai.videosplitter.recon.Json
-import dev.usemanusai.videosplitter.recon.ReconstructionWriter
 import dev.usemanusai.videosplitter.recon.ReturnRecord
+import dev.usemanusai.videosplitter.recon.ReconstructionWriter
 import dev.usemanusai.videosplitter.recon.SessionInput
 import dev.usemanusai.videosplitter.recon.SignalExtractor
-import dev.usemanusai.videosplitter.recon.Times
 import dev.usemanusai.videosplitter.recon.TouchRecord
+import dev.usemanusai.videosplitter.recon.Times
 import java.io.File
 import java.io.FileOutputStream
 
 /**
- * Writes a self-describing session bundle in the same format the Termux
- * recorder and the dashboard use: `manifest.json`, `timeline.jsonl`,
+ * Writes the session bundle: `manifest.json`, `timeline.jsonl`,
  * `TIMELINE.md`, `frames/`, `ocr/`, plus the reconstruction outputs
  * (`agent_trace.jsonl`, `RECONSTRUCTION.md`, `TRANSLATION.md`,
  * `translation/<frame id>.md`).
+ *
+ * The journal is appended live so a crash still leaves a readable timeline;
+ * at finalize it is rebuilt without the frames a transient retraction
+ * dropped, and the counts are derived from the records actually kept.
  */
 class SessionWriter(
     val dir: File,
@@ -33,13 +35,12 @@ class SessionWriter(
     private val frameRecords = mutableListOf<FrameRecord>()
     private val returns = mutableListOf<ReturnRecord>()
     private val touches = mutableListOf<TouchRecord>()
-    private val counts = mutableMapOf(
-        "frames" to 0, "state_frames" to 0, "sample_frames" to 0,
-        "returns" to 0, "transients_removed" to 0, "touches" to 0,
-    )
+    private val journalEvents = mutableListOf<LinkedHashMap<String, Any?>>()
+    private val droppedFrameIds = mutableSetOf<String>()
     private var screenWidth = 0
     private var screenHeight = 0
     private var sessionId = dir.name
+    private var nextFrameIndex = 1
 
     fun begin(startedMs: Long, screenWidth: Int, screenHeight: Int) {
         this.startedMs = startedMs
@@ -56,26 +57,23 @@ class SessionWriter(
         )
     }
 
-    /** Writes the frame JPEG and journals it. Returns the frame id. */
+    /** Writes the frame JPEG and journals it. Returns the frame record. */
     fun writeFrame(bitmap: android.graphics.Bitmap, tMs: Long, frameClass: String): FrameRecord {
-        val index = counts["frames"]!! + 1
-        val frameId = "f%06d".format(index)
+        // Ids are never reused, even after a transient drops an earlier frame,
+        // so references in the timeline always stay meaningful.
+        val frameId = "f%06d".format(nextFrameIndex++)
         val file = File(framesDir, "$frameId.jpg")
         FileOutputStream(file).use { bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 85, it) }
-        counts["frames"] = index
-        counts["${frameClass}_frames"] = counts["${frameClass}_frames"]!! + 1
-        val dwell = previousStateTMs?.let { tMs - it } ?: 0
-        if (frameClass == "state") previousStateTMs = tMs
         val record = FrameRecord(
             id = frameId, tMs = tMs - startedMs, frameClass = frameClass,
-            file = "frames/$frameId.jpg", dwellMs = dwell,
+            file = "frames/$frameId.jpg",
         )
         frameRecords += record
         journalEvent(
             linkedMapOf(
                 "type" to "frame",
                 "t_ms" to record.tMs,
-                "time" to Times.iso(startedMs + record.tMs),
+                "time" to Times.iso(tMs),
                 "id" to frameId,
                 "file" to record.file,
                 "class" to frameClass,
@@ -84,10 +82,7 @@ class SessionWriter(
         return record
     }
 
-    private var previousStateTMs: Long? = null
-
     fun writeReturn(tMs: Long, sameAsFrameId: String, awayMs: Long) {
-        counts["returns"] = counts["returns"]!! + 1
         returns += ReturnRecord(tMs - startedMs, sameAsFrameId, awayMs)
         journalEvent(
             linkedMapOf(
@@ -102,7 +97,7 @@ class SessionWriter(
 
     /** Removes a transient frame: file deleted, journal records the removal. */
     fun dropTransient(tMs: Long, frameId: String, sameAsFrameId: String) {
-        counts["transients_removed"] = counts["transients_removed"]!! + 1
+        if (!droppedFrameIds.add(frameId)) return
         File(framesDir, "$frameId.jpg").delete()
         ocrFile(frameId).delete()
         frameRecords.removeAll { it.id == frameId }
@@ -119,7 +114,6 @@ class SessionWriter(
     }
 
     fun addTouch(tMs: Long, gesture: String, x: Float, y: Float, effect: String?) {
-        counts["touches"] = counts["touches"]!! + 1
         touches += TouchRecord(tMs - startedMs, gesture, x, y, effect)
         journalEvent(
             linkedMapOf(
@@ -138,6 +132,11 @@ class SessionWriter(
         ocrFile(frameId).writeText(text)
     }
 
+    fun countsSummary(): String {
+        val kept = frameRecords.size
+        return "frames $kept, returns ${returns.size}, transients ${droppedFrameIds.size}"
+    }
+
     private fun ocrFile(frameId: String) = File(ocrDir, "$frameId.txt")
 
     /** Blocks briefly until in-flight OCR settles, then writes everything else. */
@@ -151,21 +150,28 @@ class SessionWriter(
                 "reason" to endReason,
             ),
         )
-        // Attach OCR text to the frame records for the reconstructor.
-        val framesWithText = frameRecords.map { record ->
-            val text = ocrFile(record.id).takeIf { it.exists() }?.readText()
-            record.copy(ocrText = text)
+        rebuildJournal()
+
+        // Dwell is measured from each state's own appearance to the next kept
+        // frame; the last state runs to the end of the session.
+        val keptFrames = frameRecords.sortedBy { it.tMs }
+        val withDwell = keptFrames.mapIndexed { index, record ->
+            if (record.frameClass != "state") {
+                record
+            } else {
+                val nextTMs = keptFrames.getOrNull(index + 1)?.tMs ?: (endMs - startedMs)
+                record.copy(dwellMs = (nextTMs - record.tMs).coerceAtLeast(0))
+            }
         }
-        val lastState = framesWithText.lastOrNull { it.frameClass == "state" }
         val input = SessionInput(
             sessionId = sessionId,
-            startedMs = 0,
+            startedMs = startedMs,
             endedMs = endMs - startedMs,
             endReason = endReason,
-            frames = framesWithText,
+            frames = withDwell,
             returns = returns,
             touches = touches,
-            deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
+            deviceModel = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim(),
             screenWidth = screenWidth,
             screenHeight = screenHeight,
         )
@@ -175,29 +181,50 @@ class SessionWriter(
         File(dir, "RECONSTRUCTION.md").writeText(ReconstructionWriter.reconstructionMarkdown(input, result))
         File(dir, "TRANSLATION.md").writeText(ReconstructionWriter.translationMarkdown(input, result))
         val translationDir = dir.resolve("translation").apply { mkdirs() }
-        for (frame in framesWithText.filter { it.frameClass == "state" }) {
+        for (frame in withDwell.filter { it.frameClass == "state" }) {
             translationDir.resolve("${frame.id}.md")
                 .writeText(ReconstructionWriter.frameTranslation(input, frame, result))
         }
-        writeManifest(endMs, endReason)
-        writeTimelineMarkdown(framesWithText)
+        writeManifest(endMs, endReason, withDwell)
+        writeTimelineMarkdown(withDwell)
     }
 
-    private fun writeManifest(endMs: Long, endReason: String) {
+    /** Rewrites timeline.jsonl without the frame events that were dropped. */
+    private fun rebuildJournal() {
+        val kept = journalEvents.filter { event ->
+            !(event["type"] == "frame" && event["id"] in droppedFrameIds)
+        }
+        journal.writeText(kept.joinToString("") { Json.encode(it) + "\n" })
+    }
+
+    private fun writeManifest(endMs: Long, endReason: String, keptFrames: List<FrameRecord>) {
+        val counts = mapOf(
+            "frames" to keptFrames.size,
+            "state_frames" to keptFrames.count { it.frameClass == "state" },
+            "sample_frames" to keptFrames.count { it.frameClass == "sample" },
+            "returns" to returns.size,
+            "transients_removed" to droppedFrameIds.size,
+            "touches" to touches.size,
+        )
         val manifest = linkedMapOf<String, Any?>(
             "session_id" to sessionId,
             "source" to "live",
             "app" to "termux-video-splitter-apk",
-            "app_version" to BuildConfigInfo.version,
+            "app_version" to "1.1.0",
             "started_ms" to 0,
             "started" to Times.iso(startedMs),
             "ended_ms" to endMs - startedMs,
             "ended" to Times.iso(endMs),
+            // The fields the dashboard's session reader expects.
+            "duration_ms" to (endMs - startedMs),
+            "started_at" to Times.iso(startedMs),
+            "ended_at" to Times.iso(endMs),
+            "complete" to (endReason == "stopped by user"),
             "end_reason" to endReason,
             "device" to mapOf(
-                "model" to "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
-                "release" to Build.VERSION.RELEASE,
-                "sdk" to Build.VERSION.SDK_INT,
+                "model" to "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim(),
+                "release" to android.os.Build.VERSION.RELEASE,
+                "sdk" to android.os.Build.VERSION.SDK_INT,
             ),
             "screen" to mapOf("width" to screenWidth, "height" to screenHeight),
             "detection" to mapOf(
@@ -222,14 +249,8 @@ class SessionWriter(
         File(dir, "TIMELINE.md").writeText(out.toString())
     }
 
-    fun countsSummary(): String =
-        "frames ${counts["frames"]}, returns ${counts["returns"]}, transients ${counts["transients_removed"]}"
-
     private fun journalEvent(fields: LinkedHashMap<String, Any?>) {
+        journalEvents += fields
         journal.appendText(Json.encode(fields) + "\n")
-    }
-
-    private object BuildConfigInfo {
-        val version = "1.1.0"
     }
 }

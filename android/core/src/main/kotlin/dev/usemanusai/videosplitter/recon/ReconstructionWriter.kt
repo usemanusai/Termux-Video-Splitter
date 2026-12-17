@@ -29,11 +29,15 @@ object ReconstructionWriter {
 
     fun agentTraceJsonl(session: SessionInput, result: AgentReconstructor.Result): String {
         val lines = mutableListOf<String>()
+
+        // t_ms stays relative to the session start; the wall-clock `time`
+        // field adds the session's absolute origin so events carry the real
+        // recording date.
         fun event(type: String, tMs: Long, frameId: String?, fields: Map<String, Any?>) {
             val map = linkedMapOf<String, Any?>(
                 "type" to type,
                 "t_ms" to tMs,
-                "time" to Times.iso(tMs),
+                "time" to Times.iso(session.startedMs + tMs),
             )
             if (frameId != null) map["frame"] = frameId
             map.putAll(fields)

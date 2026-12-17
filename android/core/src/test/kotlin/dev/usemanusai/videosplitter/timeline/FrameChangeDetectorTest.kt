@@ -39,14 +39,16 @@ class FrameChangeDetectorTest {
     }
 
     @Test
-    fun `a settled change keeps a new state`() {
+    fun `a settled change keeps a new state only after the settling interval`() {
         val detector = FrameChangeDetector()
         detector.onFrame(0, signature(1))
         val changed = signature(2)
         // The excursion just began: nothing stored yet.
         assertTrue(detector.onFrame(1000, changed) is FrameChangeDetector.Decision.Noise)
-        // After 500 ms of stillness the change has settled into a state.
-        val decision = detector.onFrame(1500, changed)
+        // Only 0 ms of stillness so far: not settled yet.
+        assertTrue(detector.onFrame(1500, changed) is FrameChangeDetector.Decision.Noise)
+        // 400 ms of stillness: settle into a state.
+        val decision = detector.onFrame(1900, changed)
         assertTrue(decision is FrameChangeDetector.Decision.State, "got $decision")
         assertEquals(2, detector.stored.size)
     }
@@ -77,7 +79,8 @@ class FrameChangeDetectorTest {
         detector.onFrame(0, first)
         val second = signature(2)
         detector.onFrame(1000, second)
-        detector.onFrame(1400, second) // settle into the second screen
+        detector.onFrame(1400, second)
+        assertTrue(detector.onFrame(1800, second) is FrameChangeDetector.Decision.State)
         val back = detector.onFrame(3000, first)
         assertTrue(back is FrameChangeDetector.Decision.Return, "got $back")
         assertEquals("f000001", (back as FrameChangeDetector.Decision.Return).sameAsFrameId)
@@ -101,13 +104,33 @@ class FrameChangeDetectorTest {
         detector.onFrame(0, first)
         val excursion = signature(2)
         assertTrue(detector.onFrame(1000, excursion) is FrameChangeDetector.Decision.Noise)
-        assertTrue(detector.onFrame(2100, excursion) is FrameChangeDetector.Decision.State)
+        assertTrue(detector.onFrame(2100, excursion) is FrameChangeDetector.Decision.Noise)
+        assertTrue(detector.onFrame(2500, excursion) is FrameChangeDetector.Decision.State)
         assertEquals(2, detector.stored.size)
-        val back = detector.onFrame(2400, first)
+        val back = detector.onFrame(2800, first)
         assertTrue(back is FrameChangeDetector.Decision.Return, "got $back")
-        // The excursion lasted under 4 s: its frame is retracted.
-        assertEquals(listOf("f000002"), detector.retractTransient("f000001", 2400))
+        // The excursion lived about 1.8 s: its frame is retracted.
+        assertEquals(listOf("f000002"), detector.retractTransient("f000001", 2800))
         assertEquals(1, detector.stored.size)
+    }
+
+    @Test
+    fun `excursion duration ignores idle time before the departure`() {
+        val detector = FrameChangeDetector()
+        val first = signature(1)
+        val second = signature(2)
+        detector.onFrame(0, first)
+        // Screen A stays up for a minute.
+        assertTrue(detector.onFrame(30_000, first) is FrameChangeDetector.Decision.Noise)
+        // B appears briefly at 60 s and settles.
+        assertTrue(detector.onFrame(60_000, second) is FrameChangeDetector.Decision.Noise)
+        assertTrue(detector.onFrame(60_400, second) is FrameChangeDetector.Decision.Noise)
+        assertTrue(detector.onFrame(60_800, second) is FrameChangeDetector.Decision.State)
+        val back = detector.onFrame(62_000, first)
+        val decision = back as FrameChangeDetector.Decision.Return
+        // Away from A for about 2 s, not the 62 s since A was stored.
+        assertEquals(2_000L, decision.awayMs)
+        assertEquals(listOf("f000002"), detector.retractTransient("f000001", 62_000))
     }
 
     @Test
@@ -117,7 +140,8 @@ class FrameChangeDetectorTest {
         detector.onFrame(0, first)
         val excursion = signature(2)
         detector.onFrame(1000, excursion)
-        detector.onFrame(20000, excursion) // settle after a long time away
+        detector.onFrame(20000, excursion)
+        assertTrue(detector.onFrame(20400, excursion) is FrameChangeDetector.Decision.State)
         val back = detector.onFrame(21000, first)
         assertTrue(back is FrameChangeDetector.Decision.Return)
         assertTrue(detector.retractTransient("f000001", 21000).isEmpty())
