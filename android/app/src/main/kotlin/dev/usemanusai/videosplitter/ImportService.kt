@@ -338,12 +338,14 @@ class ImportService : Service() {
         var descriptor: android.content.res.AssetFileDescriptor? = null
         try {
             descriptor = contentResolver.openAssetFileDescriptor(uri, "r")
-            if (descriptor != null) {
+            // The descriptor form needs a known length: many providers report
+            // UNKNOWN_LENGTH (-1), which the media stack cannot use.
+            if (descriptor != null && descriptor.length > 0 && descriptor.startOffset == 0L) {
                 retriever.setDataSource(descriptor.fileDescriptor, descriptor.startOffset, descriptor.length)
                 importLog.append("source: explicit descriptor length=${descriptor.length}\n")
             } else {
+                importLog.append("source: provider stream (length=${descriptor?.length ?: -1})\n")
                 retriever.setDataSource(applicationContext, uri)
-                importLog.append("source: provider stream\n")
             }
             val durationMs = retriever.extractMetadata(
                 android.media.MediaMetadataRetriever.METADATA_KEY_DURATION,
