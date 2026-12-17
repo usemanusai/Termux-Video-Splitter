@@ -44,6 +44,10 @@ class MainActivity : AppCompatActivity() {
             startActivity(Intent(this, VisionSettingsActivity::class.java))
         }
 
+        findViewById<Button>(R.id.touch_log_settings).setOnClickListener {
+            startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        }
+
         sessionsList.setOnItemClickListener { _, _, position, _ ->
             val file = sessions()[position]
             shareBundle(file)

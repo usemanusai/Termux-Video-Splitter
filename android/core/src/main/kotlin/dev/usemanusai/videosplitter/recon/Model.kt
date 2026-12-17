@@ -26,6 +26,7 @@ data class FrameRecord(
     val frameClass: String,
     val file: String,
     val ocrText: String? = null,
+    val ocrLayout: OcrLayout? = null,
     val dwellMs: Long = 0,
     val vision: VisionAnalysis? = null,
 )
@@ -59,5 +60,38 @@ data class SessionInput(
     val screenHeight: Int = 0,
 )
 
-/** A text line read off a frame, with its vertical position for layout reasoning. */
-data class OcrLine(val text: String, val top: Float, val bottom: Float, val confidence: Float = 1f)
+/** One text line read off a frame, with its bounding box for layout reasoning. */
+data class OcrLineBox(val text: String, val x: Int, val y: Int, val width: Int, val height: Int)
+
+/**
+ * The layout of the text on one frame: every OCR line with its pixel box.
+ * Lines are tagged by screen zone so the reconstruction can tell the status
+ * strip and the input box apart from the body where agent activity shows.
+ */
+data class OcrLayout(
+    val width: Int,
+    val height: Int,
+    val lines: List<OcrLineBox>,
+) {
+    enum class Zone { STATUS, INPUT, BODY }
+
+    fun zoneOf(line: OcrLineBox): Zone {
+        val statusStrip = (height * STATUS_STRIP_FRACTION).toInt()
+        val inputStrip = (height * INPUT_STRIP_FRACTION).toInt()
+        val midY = line.y + line.height / 2
+        return when {
+            midY < statusStrip -> Zone.STATUS
+            line.y > height - inputStrip -> Zone.INPUT
+            else -> Zone.BODY
+        }
+    }
+
+    /** The text of the body zone only — where agent activity is visible. */
+    fun bodyText(): String =
+        lines.filter { zoneOf(it) == Zone.BODY }.joinToString("\n") { it.text }
+
+    companion object {
+        const val STATUS_STRIP_FRACTION = 0.06
+        const val INPUT_STRIP_FRACTION = 0.12
+    }
+}

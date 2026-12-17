@@ -73,6 +73,37 @@ class OpenAiVisionClient(
         }
     }
 
+    /** One blocking text completion on the configured endpoint (no image). */
+    fun complete(prompt: String): String {
+        val body = JSONObject().apply {
+            put("model", model)
+            put("max_tokens", 2000)
+            put(
+                "messages",
+                JSONArray().put(JSONObject().put("role", "user").put("content", prompt)),
+            )
+        }
+        val connection = URL(baseUrl.trimEnd('/') + "/chat/completions").openConnection() as HttpURLConnection
+        connection.requestMethod = "POST"
+        connection.connectTimeout = 15_000
+        connection.readTimeout = 120_000
+        connection.setRequestProperty("Authorization", "Bearer $apiKey")
+        connection.setRequestProperty("Content-Type", "application/json")
+        connection.doOutput = true
+        connection.outputStream.use { it.write(body.toString().toByteArray(StandardCharsets.UTF_8)) }
+        val code = connection.responseCode
+        if (code !in 200..299) {
+            val error = connection.errorStream?.readBytes()?.toString(StandardCharsets.UTF_8)?.take(300)
+            connection.disconnect()
+            throw IllegalStateException("endpoint returned HTTP $code: $error")
+        }
+        val text = connection.inputStream.readBytes().toString(StandardCharsets.UTF_8)
+        connection.disconnect()
+        return JSONObject(text)
+            .getJSONArray("choices").getJSONObject(0)
+            .getJSONObject("message").getString("content")
+    }
+
     private fun imageDataUrl(bitmap: Bitmap): String {
         val scaled = if (bitmap.width > MAX_WIDTH) {
             Bitmap.createScaledBitmap(bitmap, MAX_WIDTH, bitmap.height * MAX_WIDTH / bitmap.width, true)

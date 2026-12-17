@@ -172,6 +172,31 @@ class FrameChangeDetectorTest {
     }
 
     @Test
+    fun `a departure is recorded for the screen actually showing after a return`() {
+        val detector = FrameChangeDetector()
+        val a = signature(1)
+        val b = signature(2)
+        val c = signature(3)
+        detector.onFrame(0, a)
+        // Long excursion: departs A at 10 s, stores one burst sample at 11 s.
+        detector.onFrame(10_000, b)
+        assertTrue(detector.onFrame(11_000, signature(4)) is FrameChangeDetector.Decision.Sample)
+        // Returns straight to A at 15 s; the sample lived 4 s, so it stays.
+        val firstBack = detector.onFrame(15_000, a)
+        assertTrue(firstBack is FrameChangeDetector.Decision.Return)
+        assertTrue(detector.retractTransient("f000001", 15_000).isEmpty())
+        // New excursion departs A (the screen actually showing) at 20 s,
+        // settles as f000003, and returns at 22 s.
+        detector.onFrame(20_000, c)
+        detector.onFrame(20_400, c)
+        assertTrue(detector.onFrame(20_800, c) is FrameChangeDetector.Decision.State)
+        val back = detector.onFrame(22_000, a)
+        val decision = back as FrameChangeDetector.Decision.Return
+        assertEquals(2_000L, decision.awayMs)
+        assertEquals(listOf("f000002", "f000003"), detector.retractTransient("f000001", 22_000))
+    }
+
+    @Test
     fun `a long excursion is kept even when the screen returns`() {
         val detector = FrameChangeDetector()
         val first = signature(1)

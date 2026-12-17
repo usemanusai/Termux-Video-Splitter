@@ -36,6 +36,7 @@ class SessionWriter(
     private var startedMs = 0L
     private val frameRecords = mutableListOf<FrameRecord>()
     private val visionByFrame = mutableMapOf<String, dev.usemanusai.videosplitter.recon.VisionAnalysis>()
+    private val ocrLayoutByFrame = mutableMapOf<String, dev.usemanusai.videosplitter.recon.OcrLayout>()
     private val returns = mutableListOf<ReturnRecord>()
     private val touches = mutableListOf<TouchRecord>()
     private val journalEvents = mutableListOf<LinkedHashMap<String, Any?>>()
@@ -44,6 +45,10 @@ class SessionWriter(
     private var screenHeight = 0
     private var sessionId = dir.name
     private var nextFrameIndex = 1
+
+    /** Set when the bundle is final; late writes from background tasks are dropped. */
+    @Volatile
+    private var closed = false
 
     fun begin(startedMs: Long, screenWidth: Int, screenHeight: Int) {
         this.startedMs = startedMs
@@ -98,11 +103,15 @@ class SessionWriter(
         )
     }
 
-    /** Removes a transient frame: file deleted, journal records the removal. */
+    /** Removes a transient frame: artifacts deleted, journal records the removal. */
     fun dropTransient(tMs: Long, frameId: String, sameAsFrameId: String) {
         if (!droppedFrameIds.add(frameId)) return
         File(framesDir, "$frameId.jpg").delete()
         ocrFile(frameId).delete()
+        File(ocrDir, "$frameId.json").delete()
+        File(visionDir, "$frameId.json").delete()
+        synchronized(visionByFrame) { visionByFrame.remove(frameId) }
+        synchronized(ocrLayoutByFrame) { ocrLayoutByFrame.remove(frameId) }
         frameRecords.removeAll { it.id == frameId }
         journalEvent(
             linkedMapOf(
@@ -132,13 +141,30 @@ class SessionWriter(
     }
 
     fun writeOcr(frameId: String, text: String) {
+        if (closed) return
         ocrFile(frameId).writeText(text)
     }
 
     /** Stores a vision analysis both on disk (bundle) and in memory (reconstruction). */
     fun writeVision(frameId: String, analysis: dev.usemanusai.videosplitter.recon.VisionAnalysis) {
+        if (closed) return
         synchronized(visionByFrame) { visionByFrame[frameId] = analysis }
         File(visionDir, "$frameId.json").writeText(VisionCodec.toJson(analysis))
+    }
+
+    /** Stores the structured OCR layout alongside the plain text. */
+    fun writeOcrLayout(frameId: String, layout: dev.usemanusai.videosplitter.recon.OcrLayout) {
+        if (closed) return
+        synchronized(ocrLayoutByFrame) { ocrLayoutByFrame[frameId] = layout }
+        val lines = layout.lines.map {
+            linkedMapOf<String, Any?>(
+                "text" to it.text, "x" to it.x, "y" to it.y,
+                "w" to it.width, "h" to it.height,
+            )
+        }
+        File(ocrDir, "$frameId.json").writeText(
+            Json.encode(linkedMapOf("width" to layout.width, "height" to layout.height, "lines" to lines)) + "\n",
+        )
     }
 
     fun countsSummary(): String {
@@ -151,6 +177,7 @@ class SessionWriter(
     /** Blocks briefly until in-flight OCR settles, then writes everything else. */
     fun finish(endMs: Long, endReason: String, awaitOcr: () -> Unit) {
         awaitOcr()
+        closed = true
         journalEvent(
             linkedMapOf(
                 "type" to "session_end",
@@ -169,7 +196,8 @@ class SessionWriter(
             val ocr = ocrFile(record.id).takeIf { file -> file.exists() }?.readText()
             val vision = synchronized(visionByFrame) { visionByFrame[record.id] }
                 ?: VisionCodec.fromJson(File(visionDir, "${record.id}.json").takeIf { f -> f.exists() }?.readText().orEmpty())
-            record.copy(ocrText = ocr, vision = vision)
+            val layout = synchronized(ocrLayoutByFrame) { ocrLayoutByFrame[record.id] }
+            record.copy(ocrText = ocr, vision = vision, ocrLayout = layout)
         }
         val withDwell = keptFrames.mapIndexed { index, record ->
             if (record.frameClass != "state") {

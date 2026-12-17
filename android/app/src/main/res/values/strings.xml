@@ -4,4 +4,5 @@
     <string name="start_recording">Start recording</string>
     <string name="stop_recording">Stop and write bundle</string>
     <string name="idle">Idle. Starting records the screen as a screenshot timeline: one frame per real change, full OCR translation, and an agent-session reconstruction.</string>
+    <string name="touch_log_description">Logs touch events for the Screen Timeline recorder so session bundles carry the actions behind screen changes.</string>
 </resources>

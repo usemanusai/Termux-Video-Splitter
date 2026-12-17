@@ -72,10 +72,22 @@ object SignalExtractor {
         val toolCalls = mutableListOf<ToolCall>()
         val thinking = mutableListOf<ThinkingSpan>()
         val prompts = mutableListOf<UserPrompt>()
+        // OCR, layout-aware OCR and vision transcribe the same pixels, so the
+        // same visible line can surface from more than one source; keep the
+        // first sighting of each distinct signal per frame.
+        val seenTools = HashSet<Triple<String, String, String>>()
+        val seenThinking = HashSet<Pair<String, String>>()
+        val seenPrompts = HashSet<Pair<String, String>>()
         for (frame in frames) {
-            // Mine both the raw OCR text and the vision model's transcription
-            // of the same frame: whichever read the pixels better wins.
-            val sources = listOfNotNull(frame.ocrText, frame.vision?.visibleText)
+            // Mine the layout-aware body text when the pixel boxes are known
+            // (it keeps status-bar noise out), else the raw OCR text, and
+            // always the vision transcription: whichever read the pixels
+            // best wins.
+            val layoutText = frame.ocrLayout?.takeIf { it.lines.isNotEmpty() }?.bodyText()
+            val sources = buildList {
+                if (layoutText != null) add(layoutText) else frame.ocrText?.let(::add)
+                frame.vision?.visibleText?.takeIf { it.isNotBlank() }?.let(::add)
+            }
             for (text in sources) {
             for (rawLine in text.lines()) {
                 val line = rawLine.trim()
@@ -86,17 +98,23 @@ object SignalExtractor {
                         .let { if (it == "python" || it == "python3") "python" else it }
                         .let { if (it == "pip" || it == "pip3") "pip" else it }
                     val command = line.trimStart('[', '$', '>', ' ', '\t')
-                    toolCalls += ToolCall(tool, command, frame.tMs, frame.id)
+                    if (seenTools.add(Triple(tool, command, frame.id))) {
+                        toolCalls += ToolCall(tool, command, frame.tMs, frame.id)
+                    }
                 }
                 for ((regex, name) in harnessTool) {
                     if (regex.containsMatchIn(line)) {
-                        toolCalls += ToolCall(name, line, frame.tMs, frame.id)
+                        if (seenTools.add(Triple(name, line, frame.id))) {
+                            toolCalls += ToolCall(name, line, frame.tMs, frame.id)
+                        }
                         break
                     }
                 }
                 for (regex in thinkingIndicator) {
                     if (regex.containsMatchIn(line)) {
-                        thinking += ThinkingSpan(frame.tMs, frame.id, line, excerpt(frame, line))
+                        if (seenThinking.add(line to frame.id)) {
+                            thinking += ThinkingSpan(frame.tMs, frame.id, line, excerpt(frame, line))
+                        }
                         break
                     }
                 }
@@ -104,7 +122,9 @@ object SignalExtractor {
                     val match = regex.find(line)
                     if (match != null) {
                         val value = match.groupValues[1].trim()
-                        if (value.length >= 8) prompts += UserPrompt(frame.tMs, frame.id, value)
+                        if (value.length >= 8 && seenPrompts.add(value to frame.id)) {
+                            prompts += UserPrompt(frame.tMs, frame.id, value)
+                        }
                         break
                     }
                 }

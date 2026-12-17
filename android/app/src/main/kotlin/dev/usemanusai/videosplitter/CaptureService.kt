@@ -26,8 +26,11 @@ import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import dev.usemanusai.videosplitter.timeline.DetectionConfig
 import dev.usemanusai.videosplitter.timeline.FrameChangeDetector
+import java.io.ByteArrayOutputStream
+import java.io.File
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicInteger
+import android.graphics.BitmapFactory
 
 /**
  * Foreground service that captures the screen through MediaProjection and runs
@@ -50,10 +53,15 @@ class CaptureService : Service() {
     private val visionPending = AtomicInteger(0)
     private var packedBuffer: ByteBuffer? = null
 
+    /** Bumped per capture session; finalize only cleans up its own generation. */
+    private val generation = AtomicInteger(0)
+
     private lateinit var detector: FrameChangeDetector
     private val pollMs = 250L
     private var startedAt = 0L
     private var running = false
+    private var screenW = 0
+    private var screenH = 0
 
     override fun onCreate() {
         super.onCreate()
@@ -76,12 +84,15 @@ class CaptureService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun startCapture(resultCode: Int, resultData: Intent) {
+        generation.incrementAndGet()
         thread = HandlerThread("capture").apply { start() }
         handler = Handler(thread!!.looper)
 
         val metrics = displayMetrics()
         detector = FrameChangeDetector(DetectionConfig(settleMs = 400, burstIntervalMs = 1000))
         val sessionId = SessionIds.newId()
+        screenW = metrics.widthPixels
+        screenH = metrics.heightPixels
         val prefs = VisionPrefs.load(this)
         val sessionWriter = SessionWriter(
             sessionsDir().resolve(sessionId), settleMs = 400, burstIntervalMs = 1000,
@@ -135,6 +146,15 @@ class CaptureService : Service() {
     }
 
     private fun poll() {
+        // Touches logged by the accessibility service land here.
+        for (touch in TouchSink.drain()) {
+            writer?.addTouch(
+                touch.tMs, touch.gesture,
+                touch.x?.let { it / screenW.coerceAtLeast(1) } ?: 0f,
+                touch.y?.let { it / screenH.coerceAtLeast(1) } ?: 0f,
+                effect = null,
+            )
+        }
         val imageReader = reader ?: return
         val image = imageReader.acquireLatestImage() ?: return
         val bitmap = try {
@@ -193,26 +213,68 @@ class CaptureService : Service() {
         recognizer.process(InputImage.fromBitmap(copy, 0))
             .addOnSuccessListener { text ->
                 sessionWriter.writeOcr(record.id, text.text)
+                // Structured layout: every line with its pixel box, so the
+                // reconstruction can tell the status strip and input box
+                // apart from the body.
+                val lines = text.textBlocks.flatMap { block ->
+                    block.lines.mapNotNull { line ->
+                        val box = line.boundingBox ?: return@mapNotNull null
+                        dev.usemanusai.videosplitter.recon.OcrLineBox(
+                            text = line.text,
+                            x = box.left, y = box.top,
+                            width = box.width(), height = box.height(),
+                        )
+                    }
+                }
+                sessionWriter.writeOcrLayout(
+                    record.id,
+                    dev.usemanusai.videosplitter.recon.OcrLayout(screenW, screenH, lines),
+                )
             }
             .addOnFailureListener { status("OCR failed for ${record.id}: ${it.message}") }
             .addOnCompleteListener {
                 ocrPending.decrementAndGet()
                 copy.recycle()
             }
-        // Vision translation of the same frame, on its own serial executor.
+        // Vision translation of the same frame: the queue holds compressed
+        // bytes, not live bitmaps, and is bounded — a full queue marks the
+        // frame honestly as OCR-only instead of growing without limit.
         val client = visionClient
         val executor = visionExecutor
         if (client != null && executor != null) {
-            val visionCopy = bitmap.copy(Bitmap.Config.ARGB_8888, false)
-            if (visionCopy != null) {
+            if (visionPending.get() >= VISION_QUEUE_LIMIT) {
+                sessionWriter.writeVision(
+                    record.id,
+                    dev.usemanusai.videosplitter.recon.VisionAnalysis(error = "vision queue full; frame kept as OCR-only"),
+                )
+            } else {
+                val scaled = if (bitmap.width > 1024) {
+                    Bitmap.createScaledBitmap(bitmap, 1024, bitmap.height * 1024 / bitmap.width, true)
+                } else {
+                    bitmap
+                }
+                val jpeg = ByteArrayOutputStream().use { out ->
+                    scaled.compress(Bitmap.CompressFormat.JPEG, 70, out)
+                    out.toByteArray()
+                }
+                if (scaled !== bitmap) scaled.recycle()
                 visionPending.incrementAndGet()
                 executor.submit {
                     try {
-                        sessionWriter.writeVision(record.id, client.analyze(visionCopy))
+                        val decoded = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
+                        val analysis = if (decoded != null) {
+                            try {
+                                client.analyze(decoded)
+                            } finally {
+                                decoded.recycle()
+                            }
+                        } else {
+                            dev.usemanusai.videosplitter.recon.VisionAnalysis(error = "queued frame could not be decoded")
+                        }
+                        sessionWriter.writeVision(record.id, analysis)
                     } catch (t: Throwable) {
                         sessionWriter.writeVision(record.id, dev.usemanusai.videosplitter.recon.VisionAnalysis(error = "vision task failed: ${t.message}"))
                     } finally {
-                        visionCopy.recycle()
                         visionPending.decrementAndGet()
                     }
                 }
@@ -244,12 +306,16 @@ class CaptureService : Service() {
         }
         if (sessionWriter != null) {
             // Finalize off the main thread so waiting for in-flight OCR and
-            // vision calls, and writing the bundle, cannot block the UI.
+            // vision calls, and writing the bundle, cannot block the UI. The
+            // generation token keeps an old finalize from stopping a session
+            // that has already started again on this service instance.
+            val myGeneration = generation.get()
             Thread {
                 try {
                     sessionWriter.finish(endMs, reason) {
                         // Wait, bounded, for OCR and vision tasks already in
-                        // flight; late stragglers are reported as unknowns.
+                        // flight; late stragglers are dropped by the writer's
+                        // closed guard and reported as unknowns.
                         val deadline = System.currentTimeMillis() + 120_000
                         while (
                             (ocrPending.get() > 0 || visionPending.get() > 0) &&
@@ -258,14 +324,31 @@ class CaptureService : Service() {
                             Thread.sleep(200)
                         }
                     }
+                    // Optional: synthesize a clone spec from the finished
+                    // reconstruction with the configured text model.
+                    val client = visionClient
+                    if (client != null) {
+                        try {
+                            val spec = CloneSpecSynthesizer.synthesize(
+                                client,
+                                File(sessionWriter.dir, "RECONSTRUCTION.md").readText(),
+                                File(sessionWriter.dir, "agent_trace.jsonl").readText(),
+                            )
+                            File(sessionWriter.dir, "CLONE_SPEC.md").writeText(spec)
+                        } catch (t: Throwable) {
+                            status("Clone-spec synthesis failed: ${t.message}")
+                        }
+                    }
                     status("Bundle written: ${sessionWriter.dir.name}")
                     bundleWritten()
                 } catch (t: Throwable) {
                     status("Finalize failed: ${t.message}")
                 } finally {
-                    visionExecutor?.shutdown()
-                    ServiceCompat.stopForeground(this@CaptureService, ServiceCompat.STOP_FOREGROUND_REMOVE)
-                    stopSelf()
+                    visionExecutor?.shutdownNow()
+                    if (myGeneration == generation.get()) {
+                        ServiceCompat.stopForeground(this@CaptureService, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                        stopSelf()
+                    }
                 }
             }.start()
             return
@@ -336,6 +419,9 @@ class CaptureService : Service() {
         const val EXTRA_STATUS = "status"
         const val CHANNEL_ID = "capture"
         const val NOTIFICATION_ID = 41
+
+        /** Maximum vision tasks waiting at once; beyond this, frames stay OCR-only. */
+        const val VISION_QUEUE_LIMIT = 6
 
         @Volatile
         var lastStatus: String? = null

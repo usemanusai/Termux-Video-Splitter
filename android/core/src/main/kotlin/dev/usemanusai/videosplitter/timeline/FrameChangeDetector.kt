@@ -62,6 +62,9 @@ class FrameChangeDetector(
     private var changing = false
     private var lastSampleTMs = 0L
 
+    /** The frame whose screen is showing right now (settled screens only). */
+    private var currentScreen: String? = null
+
     /** When each stored anchor was actually left by a change. */
     private val departures = HashMap<String, Long>()
 
@@ -116,12 +119,15 @@ class FrameChangeDetector(
         matchAnchor(signature)?.let { anchor ->
             val awayMs = tMs - departureMs(anchor.frameId)
             changing = false
+            currentScreen = anchor.frameId
             return Decision.Return(tMs, anchor.frameId, awayMs = awayMs)
         }
         if (!changing) {
             changing = true
             excursionStartTMs = tMs
-            anchors.lastOrNull()?.let { departures[it.frameId] = tMs }
+            // The screen actually being left is the current settled screen,
+            // which after a return is not necessarily the newest anchor.
+            currentScreen?.let { departures[it] = tMs }
         }
         // Stillness is measured from the last real change, so a resumed
         // change restarts the settling interval.
@@ -166,6 +172,7 @@ class FrameChangeDetector(
         val frameId = "f%06d".format(nextId++)
         val frame = StoredFrame(frameId, tMs, frameClass, signature)
         anchors.addLast(frame)
+        if (frameClass == "state") currentScreen = frameId
         while (anchors.size > config.anchorWindow) {
             val evicted = anchors.removeFirst()
             departures.remove(evicted.frameId)
