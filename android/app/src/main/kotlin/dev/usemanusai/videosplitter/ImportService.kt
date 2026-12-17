@@ -104,11 +104,26 @@ class ImportService : Service() {
         lastFrameMs = 0L
         var failure: String? = null
         Thread {
+            // Any uncaught crash during import (including OOM) is written to
+            // a file the user can share, before the system handler runs.
+            val previous = Thread.getDefaultUncaughtExceptionHandler()
+            Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+                try {
+                    val stack = java.io.StringWriter().also { error.printStackTrace(java.io.PrintWriter(it)) }.toString()
+                    File(importDir(), "last-import-crash.txt").writeText(
+                        "time: ${System.currentTimeMillis()}\nthread: ${thread.name}\n${stack}\n",
+                    )
+                } catch (_: Throwable) {
+                }
+                previous?.uncaughtException(thread, error)
+            }
             try {
                 if (isVideo) importVideo(uri, sessionWriter) else importFolder(uri, sessionWriter)
             } catch (t: Throwable) {
                 failure = t.message ?: t.javaClass.simpleName
                 status("Import failed: $failure")
+            } finally {
+                Thread.setDefaultUncaughtExceptionHandler(previous)
             }
             finalizeImport(sessionWriter, failure)
         }.start()
@@ -140,6 +155,14 @@ class ImportService : Service() {
             val mime = format.getString(MediaFormat.KEY_MIME)!!
             val width = format.getInteger(MediaFormat.KEY_WIDTH)
             val height = format.getInteger(MediaFormat.KEY_HEIGHT)
+            // Very large resolutions can exceed what the decoder surface can
+            // allocate (and can fail hard, not gracefully): fall back to safe
+            // sparse sampling instead of crashing the app.
+            if (width > 4096 || height > 4096 || width <= 0 || height <= 0) {
+                status("Video is ${width}x${height}; using safe sparse sampling")
+                importVideoSlow(uri, sessionWriter)
+                return
+            }
             // Frames are stored at a working resolution of at most 1080 px
             // wide: OCR and vision read them just as well, and memory use
             // stays constant no matter how large or long the video is.
@@ -147,14 +170,37 @@ class ImportService : Service() {
             val workH = height * workW / width
             screenW = workW
             screenH = workH
-            sessionWriter.begin(startedAt, workW, workH)
 
-            reader = ImageReader.newInstance(width, height, android.graphics.PixelFormat.RGBA_8888, 2)
-            val decoder = MediaCodec.createDecoderByType(mime)
+            reader = try {
+                ImageReader.newInstance(width, height, android.graphics.PixelFormat.RGBA_8888, 2)
+            } catch (t: Throwable) {
+                status("Decoder surface unavailable (${t.message}); falling back to safe sampling")
+                importVideoSlow(uri, sessionWriter)
+                return
+            }
+            val decoder = try {
+                MediaCodec.createDecoderByType(mime)
+            } catch (t: Throwable) {
+                status("No decoder for $mime (${t.message}); falling back to safe sampling")
+                importVideoSlow(uri, sessionWriter)
+                return
+            }
             codec = decoder
-            decoder.configure(format, reader.surface, null, 0)
-            decoder.start()
+            try {
+                decoder.configure(format, reader.surface, null, 0)
+                decoder.start()
+            } catch (t: Throwable) {
+                status("Decoder rejected this stream (${t.message}); falling back to safe sampling")
+                try {
+                    decoder.release()
+                } catch (_: Throwable) {
+                }
+                codec = null
+                importVideoSlow(uri, sessionWriter)
+                return
+            }
             status("Importing video (${width}x${height}, $mime)…")
+            sessionWriter.begin(startedAt, workW, workH)
 
             val info = MediaCodec.BufferInfo()
             var inputDone = false
@@ -232,6 +278,62 @@ class ImportService : Service() {
             }
             try {
                 reader?.close()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    /**
+     * Fallback path for videos the surface decoder cannot take (very large
+     * resolutions, unsupported codecs): sparse sampling through
+     * MediaMetadataRetriever, one candidate frame per second. Slow for long
+     * videos, but it cannot crash on allocation and keeps the exact same
+     * downstream pipeline.
+     */
+    private fun importVideoSlow(uri: Uri, sessionWriter: SessionWriter) {
+        val retriever = android.media.MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(applicationContext, uri)
+            val durationMs = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull() ?: 0L
+            if (durationMs <= 0) {
+                status("Import failed: video duration could not be read")
+                return
+            }
+            val first = retriever.getFrameAtTime(0, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            if (first == null) {
+                status("Import failed: no frame could be decoded from that video")
+                return
+            }
+            val workW = minOf(first.width, 1080)
+            val workH = first.height * workW / first.width
+            screenW = workW
+            screenH = workH
+            sessionWriter.begin(startedAt, workW, workH)
+            var mediaMs = 0L
+            var frames = 0L
+            while (mediaMs < durationMs && !cancelled) {
+                val frame = retriever.getFrameAtTime(mediaMs * 1000, android.media.MediaMetadataRetriever.OPTION_CLOSEST) ?: break
+                val bitmap = if (frame.width > workW) {
+                    Bitmap.createScaledBitmap(frame, workW, workH, true)
+                } else {
+                    frame
+                }
+                try {
+                    processFrame(bitmap, startedAt + mediaMs, sessionWriter)
+                } finally {
+                    bitmap.recycle()
+                    if (bitmap !== frame) frame.recycle()
+                }
+                frames++
+                if (frames % 60 == 0L) status("Safe sampling… ${mediaMs / 1000} s of ${durationMs / 1000} s")
+                mediaMs += 1000
+            }
+            if (frames > 0) lastFrameMs = startedAt + mediaMs
+            status("Safe sampling finished: $frames candidate frames examined")
+        } finally {
+            try {
+                retriever.release()
             } catch (_: Throwable) {
             }
         }
@@ -380,17 +482,21 @@ class ImportService : Service() {
         ocrPending.incrementAndGet()
         recognizer.process(InputImage.fromBitmap(copy, 0))
             .addOnSuccessListener { text ->
-                sessionWriter.writeOcr(record.id, text.text)
-                val lines = text.textBlocks.flatMap { block ->
-                    block.lines.mapNotNull { line ->
-                        val box = line.boundingBox ?: return@mapNotNull null
-                        dev.usemanusai.videosplitter.recon.OcrLineBox(
-                            text = line.text, x = box.left, y = box.top,
-                            width = box.width(), height = box.height(),
-                        )
+                try {
+                    sessionWriter.writeOcr(record.id, text.text)
+                    val lines = text.textBlocks.flatMap { block ->
+                        block.lines.mapNotNull { line ->
+                            val box = line.boundingBox ?: return@mapNotNull null
+                            dev.usemanusai.videosplitter.recon.OcrLineBox(
+                                text = line.text, x = box.left, y = box.top,
+                                width = box.width(), height = box.height(),
+                            )
+                        }
                     }
+                    sessionWriter.writeOcrLayout(record.id, dev.usemanusai.videosplitter.recon.OcrLayout(screenW, screenH, lines))
+                } catch (t: Throwable) {
+                    status("OCR processing failed for ${record.id}: ${t.message}")
                 }
-                sessionWriter.writeOcrLayout(record.id, dev.usemanusai.videosplitter.recon.OcrLayout(screenW, screenH, lines))
             }
             .addOnFailureListener { status("OCR failed for ${record.id}: ${it.message}") }
             .addOnCompleteListener {
