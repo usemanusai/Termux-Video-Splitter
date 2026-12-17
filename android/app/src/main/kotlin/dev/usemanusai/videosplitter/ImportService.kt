@@ -50,6 +50,7 @@ class ImportService : Service() {
     private val ocrPending = AtomicInteger(0)
     private val visionPending = AtomicInteger(0)
     private val packed = ImageFrames.Packed()
+    private val importLog = StringBuilder()
     private var screenW = 0
     private var screenH = 0
     private var startedAt = 0L
@@ -86,6 +87,8 @@ class ImportService : Service() {
             return
         }
         cancelled = false
+        importLog.setLength(0)
+        importLog.append("start source=$source\n")
         val prefs = VisionPrefs.load(this)
         if (prefs.enabled && prefs.apiKey.isNotBlank()) {
             visionClient = OpenAiVisionClient(prefs.baseUrl, prefs.apiKey, prefs.model)
@@ -174,6 +177,7 @@ class ImportService : Service() {
             reader = try {
                 ImageReader.newInstance(width, height, android.graphics.PixelFormat.RGBA_8888, 2)
             } catch (t: Throwable) {
+                importLog.append("ImageReader failed: ${t.message}\n")
                 status("Decoder surface unavailable (${t.message}); falling back to safe sampling")
                 importVideoSlow(uri, sessionWriter)
                 return
@@ -181,6 +185,7 @@ class ImportService : Service() {
             val decoder = try {
                 MediaCodec.createDecoderByType(mime)
             } catch (t: Throwable) {
+                importLog.append("decoder creation failed: ${t.message}\n")
                 status("No decoder for $mime (${t.message}); falling back to safe sampling")
                 importVideoSlow(uri, sessionWriter)
                 return
@@ -190,6 +195,7 @@ class ImportService : Service() {
                 decoder.configure(format, reader.surface, null, 0)
                 decoder.start()
             } catch (t: Throwable) {
+                importLog.append("decoder configure failed: ${t.message}\n")
                 status("Decoder rejected this stream (${t.message}); falling back to safe sampling")
                 try {
                     decoder.release()
@@ -199,12 +205,15 @@ class ImportService : Service() {
                 importVideoSlow(uri, sessionWriter)
                 return
             }
+            importLog.append("track=$track mime=$mime ${width}x${height}\n")
             status("Importing video (${width}x${height}, $mime)…")
-            sessionWriter.begin(startedAt, workW, workH)
 
             val info = MediaCodec.BufferInfo()
             var inputDone = false
             var outputDone = false
+            var samplesRead = 0L
+            var framesRendered = 0L
+            var imagesAcquired = 0L
             var nextSampleUs = -1L
             var maxPtsUs = -1L
             val intervalUs = 1_000_000L // sample candidate frames once per second
@@ -215,9 +224,12 @@ class ImportService : Service() {
                         val inputBuffer = decoder.getInputBuffer(inIdx)!!
                         val size = extractor.readSampleData(inputBuffer, 0)
                         if (size < 0) {
+                            importLog.append("sample read exhausted after $samplesRead samples at ")
+                                .append(extractor.sampleTime).append(" µs\n")
                             decoder.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                             inputDone = true
                         } else {
+                            samplesRead++
                             decoder.queueInputBuffer(inIdx, 0, size, extractor.sampleTime, 0)
                             extractor.advance()
                         }
@@ -233,10 +245,12 @@ class ImportService : Service() {
                         val due = !isConfig && info.size > 0 && (nextSampleUs < 0 || ptsUs >= nextSampleUs)
                         if (due) {
                             nextSampleUs = ptsUs + intervalUs
-                            decoder.releaseOutputBuffer(outIdx, true)
+                            framesRendered++
                             maxPtsUs = maxOf(maxPtsUs, ptsUs)
+                            decoder.releaseOutputBuffer(outIdx, true)
                             val image = awaitImage(reader, 200)
                             if (image != null) {
+                                imagesAcquired++
                                 val full = ImageFrames.toBitmap(image, packed)
                                 image.close()
                                 // Downscale immediately and recycle the
@@ -253,6 +267,9 @@ class ImportService : Service() {
                                 } finally {
                                     bitmap.recycle()
                                 }
+                            } else {
+                                importLog.append("no image acquired for rendered frame at ")
+                                    .append(ptsUs).append(" µs\n")
                             }
                         } else {
                             decoder.releaseOutputBuffer(outIdx, false)
@@ -262,6 +279,8 @@ class ImportService : Service() {
                 }
             }
             if (maxPtsUs >= 0) lastFrameMs = startedAt + maxPtsUs / 1000
+            importLog.append("summary: samples=$samplesRead rendered=$framesRendered acquired=$imagesAcquired kept=")
+                .append(sessionWriter.countsSummary()).append('\n')
             if (cancelled) status("Import cancelled")
         } finally {
             try {
@@ -370,7 +389,6 @@ class ImportService : Service() {
         }
         startedAt = sanitized.minOf { it.second }
         status("Importing ${entries.size} screenshots…")
-        var began = false
         var lastTMs = 0L
         for ((entry, tMs) in sanitized) {
             if (cancelled) break
@@ -392,12 +410,8 @@ class ImportService : Service() {
                 null
             } ?: continue
             try {
-                if (!began) {
-                    screenW = bitmap.width
-                    screenH = bitmap.height
-                    sessionWriter.begin(startedAt, screenW, screenH)
-                    began = true
-                }
+                screenW = bitmap.width
+                screenH = bitmap.height
                 // File mtimes can collide or arrive out of order; timestamps
                 // must be strictly increasing for the timeline to make sense.
                 // Synthetic or colliding times are forced strictly increasing.
@@ -456,6 +470,11 @@ class ImportService : Service() {
     // ---- shared frame pipeline (same semantics as live capture) -----------
 
     private fun processFrame(bitmap: Bitmap, tMs: Long, sessionWriter: SessionWriter) {
+        // The session is created by the first frame that actually gets here —
+        // an import that never decodes anything never writes a bundle.
+        if (!sessionWriter.began) {
+            sessionWriter.begin(startedAt, screenW, screenH)
+        }
         val signature = Signature.from(bitmap)
         when (val decision = detector().onFrame(tMs, signature)) {
             is FrameChangeDetector.Decision.State -> storeFrame(bitmap, tMs, "state", sessionWriter)
@@ -540,10 +559,11 @@ class ImportService : Service() {
 
     private fun finalizeImport(sessionWriter: SessionWriter, failure: String?) {
         try {
+            writeImportLog(sessionWriter.dir)
             if (!sessionWriter.began) {
-                // Nothing was ever decoded: no bundle, no epoch-stamped manifest.
-                sessionWriter.dir.deleteRecursively()
-                // The specific failure status is already showing; leave it.
+                // The empty session folder stays in the list with its log
+                // inside, so the failure is diagnosable instead of silent.
+                status("Import produced no frames — see IMPORT-LOG.txt in the session folder${failure?.let { " ($it)" } ?: ""}")
                 return
             }
             val endReason = when {
@@ -581,6 +601,14 @@ class ImportService : Service() {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             sendBroadcast(Intent(ACTION_BUNDLE_WRITTEN).setPackage(packageName))
             stopSelf()
+        }
+    }
+
+    private fun writeImportLog(dir: File) {
+        try {
+            importLog.insert(0, "import ${dir.name}\n")
+            File(dir, "IMPORT-LOG.txt").writeText(importLog.toString())
+        } catch (_: Throwable) {
         }
     }
 
