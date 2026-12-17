@@ -26,13 +26,16 @@ class SessionWriter(
     val dir: File,
     private val settleMs: Long,
     private val burstIntervalMs: Long,
+    private val visionModel: String? = null,
 ) {
     val framesDir = dir.resolve("frames").apply { mkdirs() }
     private val ocrDir = dir.resolve("ocr").apply { mkdirs() }
+    private val visionDir = dir.resolve("vision").apply { mkdirs() }
     private val journal = dir.resolve("timeline.jsonl")
 
     private var startedMs = 0L
     private val frameRecords = mutableListOf<FrameRecord>()
+    private val visionByFrame = mutableMapOf<String, dev.usemanusai.videosplitter.recon.VisionAnalysis>()
     private val returns = mutableListOf<ReturnRecord>()
     private val touches = mutableListOf<TouchRecord>()
     private val journalEvents = mutableListOf<LinkedHashMap<String, Any?>>()
@@ -132,6 +135,12 @@ class SessionWriter(
         ocrFile(frameId).writeText(text)
     }
 
+    /** Stores a vision analysis both on disk (bundle) and in memory (reconstruction). */
+    fun writeVision(frameId: String, analysis: dev.usemanusai.videosplitter.recon.VisionAnalysis) {
+        synchronized(visionByFrame) { visionByFrame[frameId] = analysis }
+        File(visionDir, "$frameId.json").writeText(VisionCodec.toJson(analysis))
+    }
+
     fun countsSummary(): String {
         val kept = frameRecords.size
         return "frames $kept, returns ${returns.size}, transients ${droppedFrameIds.size}"
@@ -153,10 +162,14 @@ class SessionWriter(
         rebuildJournal()
 
         // Dwell is measured from each state's own appearance to the next kept
-        // frame; the last state runs to the end of the session. OCR text is
-        // attached here from the files the recognizer wrote.
+        // frame; the last state runs to the end of the session. OCR text and
+        // vision analyses are attached here from their files / memory.
+        synchronized(visionByFrame) { }
         val keptFrames = frameRecords.sortedBy { it.tMs }.map { record ->
-            record.copy(ocrText = ocrFile(record.id).takeIf { file -> file.exists() }?.readText())
+            val ocr = ocrFile(record.id).takeIf { file -> file.exists() }?.readText()
+            val vision = synchronized(visionByFrame) { visionByFrame[record.id] }
+                ?: VisionCodec.fromJson(File(visionDir, "${record.id}.json").takeIf { f -> f.exists() }?.readText().orEmpty())
+            record.copy(ocrText = ocr, vision = vision)
         }
         val withDwell = keptFrames.mapIndexed { index, record ->
             if (record.frameClass != "state") {
@@ -235,6 +248,12 @@ class SessionWriter(
                 "settle_ms" to settleMs,
                 "burst_interval_ms" to burstIntervalMs,
             ),
+            "vision" to if (visionModel != null) {
+                // The API key is deliberately never written into a bundle.
+                mapOf("enabled" to true, "model" to visionModel)
+            } else {
+                mapOf("enabled" to false)
+            },
             "counts" to counts,
         )
         File(dir, "manifest.json").writeText(Json.encode(manifest) + "\n")

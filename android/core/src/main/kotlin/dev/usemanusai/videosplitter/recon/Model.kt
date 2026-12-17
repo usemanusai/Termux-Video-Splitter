@@ -1,5 +1,23 @@
 package dev.usemanusai.videosplitter.recon
 
+/**
+ * What a vision model read off one frame's pixels. The on-device OCR stays
+ * the primary, always-available translation; the vision pass (optional,
+ * user-configured endpoint) covers what OCR mangles: layouts, screenshots,
+ * unstructured screens, and expanded panels whose text OCR fragments.
+ */
+data class VisionAnalysis(
+    val harness: String? = null,
+    val harnessName: String? = null,
+    val summary: String? = null,
+    val visibleText: String? = null,
+    val elements: List<String> = emptyList(),
+    val actions: List<String> = emptyList(),
+    val thoughts: String? = null,
+    val model: String? = null,
+    val error: String? = null,
+)
+
 /** One screenshot kept in a session, with the OCR text read off it. */
 data class FrameRecord(
     val id: String,
@@ -9,6 +27,7 @@ data class FrameRecord(
     val file: String,
     val ocrText: String? = null,
     val dwellMs: Long = 0,
+    val vision: VisionAnalysis? = null,
 )
 
 /** A recorded return: the screen came back to an already stored frame. */

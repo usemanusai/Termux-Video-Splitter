@@ -73,7 +73,10 @@ object SignalExtractor {
         val thinking = mutableListOf<ThinkingSpan>()
         val prompts = mutableListOf<UserPrompt>()
         for (frame in frames) {
-            val text = frame.ocrText ?: continue
+            // Mine both the raw OCR text and the vision model's transcription
+            // of the same frame: whichever read the pixels better wins.
+            val sources = listOfNotNull(frame.ocrText, frame.vision?.visibleText)
+            for (text in sources) {
             for (rawLine in text.lines()) {
                 val line = rawLine.trim()
                 if (line.isEmpty()) continue
@@ -105,6 +108,7 @@ object SignalExtractor {
                         break
                     }
                 }
+            }
             }
         }
         return Signals(toolCalls, thinking, prompts)

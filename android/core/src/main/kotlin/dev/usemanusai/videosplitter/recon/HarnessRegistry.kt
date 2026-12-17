@@ -141,4 +141,27 @@ object HarnessRegistry {
         }
         return best
     }
+
+    /**
+     * Score harnesses against a vision model's attribution of the frame. A
+     * harness id or name reported by the model counts as strong evidence,
+     * because the model reads layout and logos, not just text lines.
+     */
+    fun scoreVision(vision: VisionAnalysis?): Pair<HarnessSignature, Int>? {
+        vision ?: return null
+        val id = vision.harness?.trim()?.lowercase()
+        val name = vision.harnessName?.trim()?.lowercase()
+        if (id.isNullOrBlank() && name.isNullOrBlank()) return null
+        for (harness in all) {
+            if (!id.isNullOrBlank() && (harness.id == id || harness.name.lowercase() == id)) {
+                return harness to 8
+            }
+        }
+        for (harness in all) {
+            if (!name.isNullOrBlank() && harness.name.lowercase().contains(name)) {
+                return harness to 6
+            }
+        }
+        return null
+    }
 }

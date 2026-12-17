@@ -20,6 +20,11 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".VisionSettingsActivity"
+            android:exported="false"
+            android:label="Vision settings" />
+
         <service
             android:name=".CaptureService"
             android:exported="false"

@@ -72,7 +72,53 @@ class AgentReconstructorTest {
         )
         val result = AgentReconstructor().reconstruct(withGap)
         assertEquals(1, result.untranslatedFrames)
-        assertTrue(result.unknowns.any { it.contains("1 of 4 state frames have no OCR text") })
+        assertTrue(result.unknowns.any { it.contains("1 of 4 state frames have neither OCR text nor a vision translation") })
+    }
+
+    @Test
+    fun `vision analysis carries attribution when OCR reads nothing`() {
+        val visionOnly = session.copy(
+            frames = session.frames.map {
+                if (it.id == "f000005") {
+                    it.copy(
+                        frameClass = "state",
+                        vision = VisionAnalysis(
+                            harness = "capy",
+                            harnessName = "Capy",
+                            summary = "Capy thread showing edits to a detector file.",
+                            visibleText = "Edited FrameChangeDetector +47 -43\nThought for 16s",
+                            elements = listOf("Thought for 16s", "Edited card"),
+                            actions = listOf("file edited"),
+                            model = "gpt-4o-mini",
+                        ),
+                    )
+                } else {
+                    it
+                }
+            },
+        )
+        val result = AgentReconstructor().reconstruct(visionOnly)
+        assertTrue(result.harnesses.any { it.harness.id == "capy" }, "harnesses: ${result.harnesses.map { it.harness.id }}")
+        val frame = visionOnly.frames.last()
+        val perFrame = ReconstructionWriter.frameTranslation(visionOnly, frame, result)
+        assertTrue(perFrame.contains("Vision translation"))
+        assertTrue(perFrame.contains("gpt-4o-mini"))
+        assertTrue(perFrame.contains("Thought for 16s"))
+        // Vision text is mined for signals like OCR text is.
+        assertTrue(result.signals.thinking.any { it.frameId == "f000005" })
+    }
+
+    @Test
+    fun `a failed vision analysis is reported as an unknown`() {
+        val failed = session.copy(
+            frames = session.frames.map {
+                if (it.id == "f000003") it.copy(ocrText = null, vision = VisionAnalysis(error = "HTTP 401")) else it
+            },
+        )
+        val result = AgentReconstructor().reconstruct(failed)
+        assertEquals(1, result.untranslatedFrames)
+        assertTrue(result.unknowns.any { it.contains("failed their vision analysis") })
+        assertTrue(result.unknowns.any { it.contains("neither OCR text nor a vision translation") })
     }
 
     @Test

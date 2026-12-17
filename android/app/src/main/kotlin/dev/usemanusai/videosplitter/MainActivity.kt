@@ -40,6 +40,10 @@ class MainActivity : AppCompatActivity() {
             startService(Intent(this, CaptureService::class.java).setAction(CaptureService.ACTION_STOP))
         }
 
+        findViewById<Button>(R.id.vision_settings).setOnClickListener {
+            startActivity(Intent(this, VisionSettingsActivity::class.java))
+        }
+
         sessionsList.setOnItemClickListener { _, _, position, _ ->
             val file = sessions()[position]
             shareBundle(file)

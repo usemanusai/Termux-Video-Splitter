@@ -47,8 +47,18 @@ class AgentReconstructor {
     private data class Attribution(val frame: FrameRecord, val scored: Pair<HarnessSignature, Int>?)
 
     fun reconstruct(session: SessionInput): Result {
-        // Per-frame harness attribution.
-        val attributed = session.frames.map { frame -> Attribution(frame, HarnessRegistry.score(frame.ocrText)) }
+        // Per-frame harness attribution: the stronger of OCR and vision.
+        val attributed = session.frames.map { frame ->
+            val ocrScored = HarnessRegistry.score(frame.ocrText)
+            val visionScored = HarnessRegistry.scoreVision(frame.vision)
+            val scored = when {
+                ocrScored == null -> visionScored
+                visionScored == null -> ocrScored
+                visionScored.second > ocrScored.second -> visionScored
+                else -> ocrScored
+            }
+            Attribution(frame, scored)
+        }
 
         // Aggregate into harness verdicts ordered by total evidence.
         data class Accumulator(
@@ -133,13 +143,22 @@ class AgentReconstructor {
             .map { it.key to it.value }
 
         val states = session.frames.filter { it.frameClass == "state" }
-        val translatedFrames = states.count { !it.ocrText.isNullOrBlank() }
+        val translatedFrames = states.count {
+            !it.ocrText.isNullOrBlank() || (it.vision != null && it.vision.error == null)
+        }
         val untranslatedFrames = states.size - translatedFrames
 
         val unknowns = mutableListOf<String>()
-        if (primary == null) unknowns += "No harness could be identified from the OCR text of any stored frame."
-        if (untranslatedFrames > 0) {
-            unknowns += "$untranslatedFrames of ${states.size} state frames have no OCR text; their pixels were kept but not translated."
+        if (primary == null) unknowns += "No harness could be identified from the OCR text or vision analysis of any stored frame."
+        val untranslated = states.count {
+            it.ocrText.isNullOrBlank() && (it.vision == null || it.vision.error != null)
+        }
+        if (untranslated > 0) {
+            unknowns += "$untranslated of ${states.size} state frames have neither OCR text nor a vision translation; their pixels were kept but not translated."
+        }
+        val visionFailed = states.count { it.vision?.error != null }
+        if (visionFailed > 0) {
+            unknowns += "$visionFailed state frames failed their vision analysis and fell back to OCR only."
         }
         if (signals.thinking.isEmpty() && primary != null) {
             unknowns += "No thinking indicator was visible in any translated frame; thoughts could not be captured."

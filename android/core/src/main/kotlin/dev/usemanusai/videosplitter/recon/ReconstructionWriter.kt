@@ -120,7 +120,11 @@ object ReconstructionWriter {
         if (session.deviceModel != null) {
             out += "- Device: ${session.deviceModel}, screen ${session.screenWidth}x${session.screenHeight}\n"
         }
-        out += "- Translated: ${result.translatedFrames} of ${result.translatedFrames + result.untranslatedFrames} state frames have OCR text\n"
+        val visionFrames = session.frames.count { it.frameClass == "state" && it.vision != null && it.vision.error == null }
+        if (visionFrames > 0) {
+            out += "- Vision: $visionFrames of ${session.frames.count { it.frameClass == "state" }} state frames also passed through a vision model for full translation\n"
+        }
+        out += "- Translated: ${result.translatedFrames} of ${result.translatedFrames + result.untranslatedFrames} state frames have OCR text or a vision translation\n"
         out += "\n"
 
         out += "## Harness\n"
@@ -237,6 +241,33 @@ object ReconstructionWriter {
         if (frame.dwellMs > 0) out += "- Stayed on screen: ${frame.dwellMs / 1000.0} s\n"
         out += "- Harness on screen: ${attributed?.first?.name ?: "none identified"}\n"
         out += "\n"
+        val vision = frame.vision
+        if (vision != null && vision.error == null) {
+            out += "## Vision translation (${vision.model ?: "vision model"})\n"
+            out += "\n"
+            if (!vision.summary.isNullOrBlank()) out += "${vision.summary}\n"
+            out += "\n"
+            if (vision.elements.isNotEmpty()) {
+                out += "Notable on-screen elements: ${vision.elements.joinToString("; ")}\n"
+                out += "\n"
+            }
+            if (vision.actions.isNotEmpty()) {
+                out += "Actions visible or offered: ${vision.actions.joinToString("; ")}\n"
+                out += "\n"
+            }
+            if (!vision.thoughts.isNullOrBlank()) {
+                out += "### Expanded thinking captured on this frame\n"
+                out += "\n"
+                out += "> ${vision.thoughts.take(1200)}\n"
+                out += "\n"
+            }
+        }
+        if (vision?.error != null) {
+            out += "## Vision translation failed\n"
+            out += "\n"
+            out += "${vision.error} — this frame fell back to OCR only.\n"
+            out += "\n"
+        }
         val calls = result.signals.toolCalls.filter { it.frameId == frame.id }
         if (calls.isNotEmpty()) {
             out += "## Tool and command activity\n"

@@ -45,6 +45,9 @@ class CaptureService : Service() {
     private var writer: SessionWriter? = null
     private val recognizer by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
     private val ocrPending = AtomicInteger(0)
+    private var visionExecutor: java.util.concurrent.ExecutorService? = null
+    private var visionClient: OpenAiVisionClient? = null
+    private val visionPending = AtomicInteger(0)
     private var packedBuffer: ByteBuffer? = null
 
     private lateinit var detector: FrameChangeDetector
@@ -79,10 +82,21 @@ class CaptureService : Service() {
         val metrics = displayMetrics()
         detector = FrameChangeDetector(DetectionConfig(settleMs = 400, burstIntervalMs = 1000))
         val sessionId = SessionIds.newId()
-        val sessionWriter = SessionWriter(sessionsDir().resolve(sessionId), settleMs = 400, burstIntervalMs = 1000)
+        val prefs = VisionPrefs.load(this)
+        val sessionWriter = SessionWriter(
+            sessionsDir().resolve(sessionId), settleMs = 400, burstIntervalMs = 1000,
+            visionModel = if (prefs.enabled && prefs.apiKey.isNotBlank()) prefs.model else null,
+        )
         writer = sessionWriter
         startedAt = System.currentTimeMillis()
         sessionWriter.begin(startedAt, metrics.widthPixels, metrics.heightPixels)
+
+        // Optional vision pass: one blocking call per stored frame on a
+        // single background executor, so requests never interleave.
+        if (prefs.enabled && prefs.apiKey.isNotBlank()) {
+            visionClient = OpenAiVisionClient(prefs.baseUrl, prefs.apiKey, prefs.model)
+            visionExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+        }
 
         startForeground()
 
@@ -185,6 +199,25 @@ class CaptureService : Service() {
                 ocrPending.decrementAndGet()
                 copy.recycle()
             }
+        // Vision translation of the same frame, on its own serial executor.
+        val client = visionClient
+        val executor = visionExecutor
+        if (client != null && executor != null) {
+            val visionCopy = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+            if (visionCopy != null) {
+                visionPending.incrementAndGet()
+                executor.submit {
+                    try {
+                        sessionWriter.writeVision(record.id, client.analyze(visionCopy))
+                    } catch (t: Throwable) {
+                        sessionWriter.writeVision(record.id, dev.usemanusai.videosplitter.recon.VisionAnalysis(error = "vision task failed: ${t.message}"))
+                    } finally {
+                        visionCopy.recycle()
+                        visionPending.decrementAndGet()
+                    }
+                }
+            }
+        }
     }
 
     private fun stopCapture(reason: String) {
@@ -211,13 +244,17 @@ class CaptureService : Service() {
         }
         if (sessionWriter != null) {
             // Finalize off the main thread so waiting for in-flight OCR and
-            // writing the bundle cannot block the UI.
+            // vision calls, and writing the bundle, cannot block the UI.
             Thread {
                 try {
                     sessionWriter.finish(endMs, reason) {
-                        // Wait, bounded, for OCR tasks already handed to ML Kit.
-                        val deadline = System.currentTimeMillis() + 15_000
-                        while (ocrPending.get() > 0 && System.currentTimeMillis() < deadline) {
+                        // Wait, bounded, for OCR and vision tasks already in
+                        // flight; late stragglers are reported as unknowns.
+                        val deadline = System.currentTimeMillis() + 120_000
+                        while (
+                            (ocrPending.get() > 0 || visionPending.get() > 0) &&
+                            System.currentTimeMillis() < deadline
+                        ) {
                             Thread.sleep(200)
                         }
                     }
@@ -226,6 +263,7 @@ class CaptureService : Service() {
                 } catch (t: Throwable) {
                     status("Finalize failed: ${t.message}")
                 } finally {
+                    visionExecutor?.shutdown()
                     ServiceCompat.stopForeground(this@CaptureService, ServiceCompat.STOP_FOREGROUND_REMOVE)
                     stopSelf()
                 }

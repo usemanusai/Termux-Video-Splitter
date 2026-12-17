@@ -29,6 +29,12 @@
             android:layout_height="wrap_content"
             android:text="@string/stop_recording" />
 
+        <Button
+            android:id="@+id/vision_settings"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="Vision settings" />
+
         <TextView
             android:id="@+id/sessions_title"
             android:layout_width="match_parent"
