@@ -120,8 +120,16 @@ def test_capture_plan_is_taken_from_the_device_and_its_flags(fake_device, monkey
     assert "--size 1080x2400" in " ".join(plan.argv())
 
 
-def test_the_capture_probe_asks_for_a_short_segment(fake_device):
-    """A probe must not wait for the full segment length to come back."""
+def test_the_capture_probe_asks_for_a_short_segment(fake_device, monkeypatch):
+    """The probe runs the production command, but never waits out the segment.
+
+    The probe used to run a shortened preview command, which validated a
+    different parser path: a build that accepts a three-second time limit
+    but rejects the production one passed the probe and then failed on
+    every real segment. The production command itself is probed now, and
+    the probe ends by killing it when it is still recording, so the wait
+    stays short.
+    """
     fake_device()
     recorder = Recorder(Config())
     recorder.config.capture.method = "adb"
@@ -129,8 +137,32 @@ def test_the_capture_probe_asks_for_a_short_segment(fake_device):
     plan = recorder._search_capture()
 
     assert "--time-limit 170" in " ".join(plan.argv())
-    assert plan.preview is not None
-    assert "--time-limit 3" in " ".join(plan.preview())
+    assert plan.probe
+
+    import io
+    import subprocess
+
+    killed: list[bool] = []
+
+    class NeverEnding:
+        stdout = io.BytesIO(b"")
+        stderr = io.BytesIO(b"")
+
+        def __init__(self, argv, **_kwargs):
+            self.argv = argv
+
+        def wait(self, timeout=None):
+            raise subprocess.TimeoutExpired("screenrecord", timeout)
+
+        def kill(self):
+            killed.append(True)
+
+        def communicate(self):
+            return b"", b""
+
+    monkeypatch.setattr(recorder_module.subprocess, "Popen", NeverEnding)
+    assert recorder._probe_plan(plan) == "", "a command that keeps recording past the window works"
+    assert killed == [True], "the probe must stop the command it accepted"
 
 
 def test_capture_starts_on_android_14_where_segments_are_unlimited(fake_device):
@@ -256,3 +288,37 @@ def test_every_flag_variant_is_tried_before_giving_up(fake_device, monkeypatch):
     message = str(error.value)
     assert "no capture path worked" in message
     assert message.count("screenrecord") >= 4
+
+
+def test_disabled_destinations_keep_their_backlog(tmp_path):
+    """Only destinations removed from the config lose their queued work.
+
+    Disabling a destination used to delete its undelivered backlog: the
+    files were never sent and their local copies could never be recycled.
+    """
+    from screen_timeline.recorder import configured_sink_names
+
+    config = Config()
+    config.sinks = [
+        {
+            "name": "mail", "type": "email", "smtp_host": "smtp.example.com",
+            "sender": "phone@example.com", "recipients": ["me@example.com"], "enabled": False,
+        },
+        {"name": "disk", "type": "local", "path": str(tmp_path / "out")},
+    ]
+    names = configured_sink_names(config)
+    assert names == ["mail", "disk"], "a disabled destination is still known"
+
+    from screen_timeline.store import Store
+
+    store = Store(tmp_path / "queue.db")
+    try:
+        store.create_session("s1", "live", str(tmp_path / "s1"), 1000)
+        artifact = store.add_artifact(
+            "s1", "frame", "frames/f000001.jpg", 8, "a" * 64, 1000, "", "held",
+        )
+        store.release([artifact], {"frame": ["mail"]})
+        store.remove_unknown_sinks(names)
+        assert store.pending("mail", 10, 10**15), "the disabled destination's backlog survives"
+    finally:
+        store.close()

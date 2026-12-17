@@ -121,14 +121,19 @@ class DeliveryManager:
                 wake.clear()
                 continue
             oldest_age_s = (stamp - min(item.queued_ms for item in items)) / 1000.0
+            flushed = self._flush.is_set()
             if (
                 len(items) < sink.batch_size
                 and oldest_age_s < sink.min_batch_age_s
-                and not self._flush.is_set()
+                and not flushed
             ):
                 wake.wait(0.5)
                 wake.clear()
                 continue
+            if flushed:
+                # The flush request is spent by the batch it let through; a
+                # request made while this batch runs sets the flag again.
+                self._flush.clear()
             try:
                 results = sink.send(items)
                 sink.last_error = ""

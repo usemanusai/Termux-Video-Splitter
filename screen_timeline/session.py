@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,7 +29,7 @@ from .durable import fsync_directory
 from .frames import Frame, encode_image, image_extension
 from .h264 import now_ms
 from .store import Store
-from .timeline import Journal, file_digest, iso_time, offset_label, write_bundle_docs
+from .timeline import Journal, file_digest, iso_time, offset_label, read_journal, write_bundle_docs
 
 log = logging.getLogger("screen_timeline.session")
 
@@ -294,6 +295,95 @@ class SessionWriter:
         return {"width": self.screen[0], "height": self.screen[1]}
 
 
+_FRAME_FILE = re.compile(r"^f\d{6}\.(jpg|jpeg|webp|png)$")
+
+
+def _adopt_orphan_frames(config: Config, store: Store, delivery: DeliveryManager, session_id: str, session_dir: Path) -> None:
+    """Close the crash windows of the frame write path before the bundle is built.
+
+    A frame is written in three steps: the file lands on the storage, then
+    the artifact row is inserted, then the journal event is appended. The
+    recorder can be killed between any two of them. Either gap would
+    otherwise leave a screenshot that no delivery ever carries and that
+    keeps the session folder from ever being pruned, or a queued delivery
+    whose file the bundle's timeline never mentions. Both are repaired
+    here, against the journal and the artifact table as they stand.
+    """
+    events = read_journal(session_dir)
+    journaled: dict[str, dict[str, Any]] = {
+        event["file"]: event for event in events if event["type"] == "frame" and "file" in event
+    }
+    rows = store.artifact_rel_paths(session_id)
+    adopted: list[int] = []
+
+    def register(rel_path: str, captured_ms: int, frame_id: str) -> None:
+        path = session_dir / rel_path
+        try:
+            size, digest = file_digest(path)
+        except OSError as error:
+            log.warning("could not read orphaned frame %s: %s", path, error)
+            return
+        adopted.append(
+            store.add_artifact(
+                session_id, "frame", rel_path, size, digest, captured_ms,
+                f"{frame_id} of session {session_id} (recovered)", "held",
+            )
+        )
+
+    # A row without a journal event: the delivery exists, the timeline does
+    # not mention the file yet. The event is rebuilt from the row.
+    for event_file, event in journaled.items():
+        if event_file in rows:
+            continue
+        frame_id = Path(event_file).stem
+        register(event_file, int(event.get("ts", 0)), frame_id)
+
+    frames_dir = session_dir / "frames"
+    if frames_dir.is_dir():
+        missing_journal: list[tuple[str, int]] = []
+        for path in sorted(frames_dir.iterdir()):
+            if not _FRAME_FILE.match(path.name):
+                continue
+            rel_path = f"frames/{path.name}"
+            if rel_path in journaled:
+                continue
+            try:
+                stamp_ms = int(path.stat().st_mtime * 1000)
+            except OSError:
+                continue
+            missing_journal.append((rel_path, stamp_ms))
+        if missing_journal:
+            journal = Journal(session_dir)
+            try:
+                for rel_path, stamp_ms in missing_journal:
+                    journal.write(
+                        "frame", stamp_ms, id=Path(rel_path).stem, file=rel_path,
+                        trigger="recovered", change=0.0, box=None, bytes=path_size(session_dir / rel_path),
+                    )
+                    register(rel_path, stamp_ms, Path(rel_path).stem)
+            finally:
+                journal.close()
+
+    # Files whose artifact row says dropped: a crash between the queue
+    # update and the unlink could strand them on the disk for ever.
+    for path in store.dropped_artifact_paths(session_id):
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+    if adopted:
+        store.release(adopted, delivery.sinks_by_kind())
+        log.warning("recovered %d orphaned frame(s) in session %s", len(adopted), session_id)
+
+
+def path_size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
 def finalize_session(
     config: Config, store: Store, delivery: DeliveryManager, session_id: str, session_dir: Path
 ) -> dict[str, Any]:
@@ -301,6 +391,7 @@ def finalize_session(
 
     Also used to recover a session that a crash left without an ending.
     """
+    _adopt_orphan_frames(config, store, delivery, session_id, session_dir)
     summary, documents = write_bundle_docs(session_dir, config.detection.tap_effect_ms)
     end_ms = now_ms()
     doc_ids: list[int] = []

@@ -11,6 +11,7 @@ from __future__ import annotations
 import fcntl
 import logging
 import queue
+import selectors
 import subprocess
 import threading
 import time
@@ -363,9 +364,23 @@ class LiveCapture:
             held = candidates[0].held if candidates else None
             if candidates:
                 candidates[0].held = None
-        if held is not None:
-            # The held frame shows the screen as it is now.
-            self._frames.put(Frame(now_ms(), held.width, held.height, held.data, held.segment))
+            if held is not None:
+                # The held frame shows the screen as it is now. It is queued
+                # under the same lock that publishes the new primary, so it
+                # cannot lose a race against a frame the promoted segment
+                # emits right away: the detector must never see time run
+                # backwards across a segment handover.
+                self._frames.put(Frame(now_ms(), held.width, held.height, held.data, held.segment))
+
+    def update_rotation(self, rotate_after_s: float | None) -> None:
+        """Adopt the rotation cadence of the capture path just found.
+
+        A session that began on a user command has no rotation; if a
+        reconnect resolves to a device whose screenrecord dies at a hard
+        time limit, the overlap rotation has to start with that path, or
+        every segment ends in a gap instead of an overlap.
+        """
+        self._rotate_after_s = rotate_after_s
 
     def start(self) -> None:
         self._thread.start()
@@ -405,6 +420,8 @@ class LiveCapture:
             self._gap_reason = ""
 
     def _start_segment(self) -> Segment | None:
+        if self._stop.is_set():
+            return None
         try:
             segment = Segment(self.segments_started, self._argv_factory(), self._flush_gap_ms, self._emit)
         except CaptureError as error:
@@ -422,16 +439,16 @@ class LiveCapture:
             with self._lock:
                 segments = list(self._segments)
             live: list[Segment] = []
+            failures: list[str] = []
             for segment in segments:
                 if segment.ended.is_set():
                     planned = self._rotate_after_s is not None and segment.age_s >= self._rotate_after_s
-                    if segment.frame_count == 0 or not planned:
+                    # A planned end is the rotation working as designed, even
+                    # when the screen was static for the segment's whole life:
+                    # a stream that stays up produces no frames at all.
+                    if not planned:
                         reason = segment.describe_failure()
-                        if len(segments) == 1:
-                            self._open_gap(reason)
-                            self.restarts += 1
-                            if self._on_failure is not None:
-                                self._on_failure(reason)
+                        failures.append(reason)
                         backoff = 1.0 if segment.age_s > 10.0 else min(30.0, backoff * 2)
                         next_attempt = time.monotonic() + backoff
                     segment.reap()
@@ -441,6 +458,16 @@ class LiveCapture:
                             self._decoded_done += segment.frame_count
                 else:
                     live.append(segment)
+            if failures and not live:
+                # Every stream is gone, whether one or two ended inside this
+                # pass: the gap is opened against the moment the last one
+                # was seen alive, and a full device search replaces the
+                # blind retry that a rotation overlap used to hide in.
+                reason = failures[-1]
+                self._open_gap(reason)
+                self.restarts += 1
+                if self._on_failure is not None:
+                    self._on_failure(reason)
             with self._lock:
                 primary_gone = self._primary is not None and all(s.index != self._primary for s in live)
             if primary_gone:
@@ -461,7 +488,7 @@ class LiveCapture:
                     and len(live) == 1
                     and newest.age_s >= self._rotate_after_s
                 )
-                if rotate:
+                if rotate and not self._stop.is_set():
                     self._start_segment()
             elif time.monotonic() >= next_attempt:
                 if self._start_segment() is None:
@@ -527,8 +554,31 @@ def probe_video(path: str) -> tuple[VideoInfo, list[int]]:
     stamps: list[float | None] = []
     assert packets.stdout is not None
     deadline = time.monotonic() + PACKET_READ_TIMEOUT_S
+    reader: selectors.BaseSelector | None = selectors.DefaultSelector()
     try:
-        for line in packets.stdout:
+        reader.register(packets.stdout, selectors.EVENT_READ)
+    except (ValueError, OSError):
+        # No file descriptor behind the stream: the wait cannot watch it,
+        # so the deadline degrades to a per-line check.
+        reader.close()
+        reader = None
+    try:
+        while True:
+            # The wait itself carries the deadline: an ffprobe that stalls
+            # without producing a line (a huge file on a wedged mount) must
+            # hit the timeout, not block a read for ever.
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise CaptureError(
+                    f"reading the frame index took longer than {PACKET_READ_TIMEOUT_S:.0f} s"
+                )
+            if reader is not None and not reader.select(remaining):
+                raise CaptureError(
+                    f"reading the frame index took longer than {PACKET_READ_TIMEOUT_S:.0f} s"
+                )
+            line = packets.stdout.readline()
+            if not line:
+                break
             parts = line.strip().split(",")
             if len(parts) < 3:
                 continue
@@ -541,11 +591,9 @@ def probe_video(path: str) -> tuple[VideoInfo, list[int]]:
                 # The timestamp exists but is not readable; the frame is kept
                 # and its position is filled in below.
                 stamps.append(None)
-            if time.monotonic() > deadline:
-                raise CaptureError(
-                    f"reading the frame index took longer than {PACKET_READ_TIMEOUT_S:.0f} s"
-                )
     finally:
+        if reader is not None:
+            reader.close()
         # A hung ffprobe (a huge file on a slow network mount) must not hang
         # the import for ever.
         _terminate(packets, grace_s=2.0)
@@ -596,6 +644,10 @@ class FileCapture:
         self.info, self._timeline = probe_video(path)
         self._stop = threading.Event()
         self.error: str | None = None
+        # Set when the decoder exited with a failure after frames were
+        # already produced: the import keeps what it has and marks the
+        # session as ending early instead of failing as a whole.
+        self.truncated = False
         self.frames_decoded = 0
         self._decoder_log: deque[str] = deque(maxlen=20)
         self._decoder: subprocess.Popen | None = None
@@ -650,4 +702,10 @@ class FileCapture:
             if self.frames_decoded == 0 and self.error is None:
                 tail = "; ".join(self._decoder_log) or f"ffmpeg exited with status {code}"
                 self.error = f"no frames decoded: {tail}"
+            elif code not in (0, None) and self.error is None:
+                # The decoder stopped before the file did. The frames so far
+                # are kept, but the bundle must not present the result as a
+                # complete recording of the source.
+                self.truncated = True
+                log.warning("decoder stopped before the end of %s (exit status %s)", self.path, code)
             self._frames.put(None, self._stop)

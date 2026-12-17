@@ -31,6 +31,7 @@ import ssl
 import sys
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -38,6 +39,9 @@ from urllib.parse import unquote, urlsplit
 SAFE_PART = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 DEFAULT_MAX_BYTES = 2 * 1024 * 1024 * 1024
 MIN_TOKEN_LENGTH = 16
+# A connection that sends nothing for this long is dead: a phone that lost
+# its Wi-Fi mid-upload must not hold a thread and a temp file for ever.
+IDLE_TIMEOUT_S = 120
 
 
 def split_path(raw_path: str) -> list[str] | None:
@@ -54,6 +58,7 @@ def split_path(raw_path: str) -> list[str] | None:
 class Receiver(BaseHTTPRequestHandler):
     server_version = "screen-timeline-receiver/1"
     protocol_version = "HTTP/1.1"
+    timeout = IDLE_TIMEOUT_S
     root: Path = Path(".")
     token: str = ""
     max_bytes: int = DEFAULT_MAX_BYTES
@@ -113,7 +118,13 @@ class Receiver(BaseHTTPRequestHandler):
             self._reply(413, {"ok": False, "error": f"larger than the limit of {self.max_bytes} bytes"}, close=True)
             return
         expected = self.headers.get("X-Content-SHA256", "").strip().lower()
-        if expected and not re.fullmatch(r"[0-9a-f]{64}", expected):
+        if not expected:
+            # Without a digest the transfer cannot be checked, and a damaged
+            # file would be moved into place as if it were confirmed. The
+            # sender this receiver is built for always sends the header.
+            self._reply(400, {"ok": False, "error": "X-Content-SHA256 is required"}, close=True)
+            return
+        if not re.fullmatch(r"[0-9a-f]{64}", expected):
             self._reply(400, {"ok": False, "error": "X-Content-SHA256 is not a SHA-256 hex digest"}, close=True)
             return
 
@@ -147,6 +158,15 @@ class Receiver(BaseHTTPRequestHandler):
                 self._reply(422, {"ok": False, "error": "checksum mismatch", "sha256": actual})
                 return
             os.replace(handle.name, target)
+            # The 201 tells the sender the file is confirmed, and the phone
+            # then deletes its own copy: the directory entry has to be on
+            # the storage before that, or a power cut here loses the file
+            # everywhere at once.
+            dir_fd = os.open(str(target.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
         except (OSError, ConnectionError) as error:
             try:
                 os.unlink(handle.name)
@@ -155,6 +175,20 @@ class Receiver(BaseHTTPRequestHandler):
             self._reply(500, {"ok": False, "error": str(error)}, close=True)
             return
         self._reply(201, {"ok": True, "path": "/".join(parts), "bytes": length, "sha256": actual})
+
+
+def sweep_partials(directory: Path, max_age_s: float = 3600.0) -> int:
+    """Delete temporary upload files that an interrupted request left behind."""
+    cutoff = time.time() - max_age_s
+    removed = 0
+    for path in directory.rglob(".*.partial"):
+        try:
+            if path.stat().st_mtime < cutoff:
+                path.unlink()
+                removed += 1
+        except OSError:
+            continue
+    return removed
 
 
 def read_token(args: argparse.Namespace) -> str:
@@ -197,9 +231,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--key", default="", help="TLS private key (PEM)")
     parser.add_argument("--quiet", action="store_true", help="do not log requests")
     args = parser.parse_args(argv)
+    if args.max_mb <= 0:
+        parser.error("--max-mb must be a positive number of megabytes")
     token = read_token(args)
+    root = Path(args.dir).expanduser()
+    stale = sweep_partials(root)
+    if stale:
+        print(f"Removed {stale} interrupted upload file(s) left by earlier requests.", flush=True)
     server = make_server(
-        Path(args.dir).expanduser(), args.host, args.port, token, args.max_mb * 1024 * 1024,
+        root, args.host, args.port, token, args.max_mb * 1024 * 1024,
         args.cert, args.key, args.quiet,
     )
     scheme = "https" if args.cert else "http"

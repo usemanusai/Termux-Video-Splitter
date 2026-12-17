@@ -226,16 +226,26 @@ class Store:
         paths: list[Path] = []
         with self._lock:
             for artifact_id in artifact_ids:
-                row = self._db.execute(
-                    "SELECT a.rel_path, s.dir FROM artifacts a JOIN sessions s ON s.id=a.session_id WHERE a.id=?",
-                    (artifact_id,),
-                ).fetchone()
-                if row is None:
-                    continue
-                self._db.execute(
-                    "UPDATE artifacts SET state='dropped', local_present=0 WHERE id=?", (artifact_id,)
-                )
-                self._db.execute("DELETE FROM deliveries WHERE artifact_id=?", (artifact_id,))
+                # One transaction per artifact: a crash between the update and
+                # the delete must not leave pending delivery rows attached to
+                # a dropped artifact, where nothing would ever transition them.
+                self._db.execute("BEGIN IMMEDIATE")
+                try:
+                    row = self._db.execute(
+                        "SELECT a.rel_path, s.dir FROM artifacts a JOIN sessions s ON s.id=a.session_id WHERE a.id=?",
+                        (artifact_id,),
+                    ).fetchone()
+                    if row is None:
+                        self._db.execute("COMMIT")
+                        continue
+                    self._db.execute(
+                        "UPDATE artifacts SET state='dropped', local_present=0 WHERE id=?", (artifact_id,)
+                    )
+                    self._db.execute("DELETE FROM deliveries WHERE artifact_id=?", (artifact_id,))
+                    self._db.execute("COMMIT")
+                except BaseException:
+                    self._db.execute("ROLLBACK")
+                    raise
                 paths.append(Path(row["dir"]) / row["rel_path"])
         return paths
 
@@ -244,6 +254,24 @@ class Store:
         with self._lock:
             rows = self._db.execute("SELECT id FROM artifacts WHERE state='held'").fetchall()
         return [int(r["id"]) for r in rows]
+
+    def artifact_rel_paths(self, session_id: str) -> set[str]:
+        """Every stored path the session already has an artifact row for."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT rel_path FROM artifacts WHERE session_id=?", (session_id,)
+            ).fetchall()
+        return {r["rel_path"] for r in rows}
+
+    def dropped_artifact_paths(self, session_id: str) -> list[Path]:
+        """Local paths of dropped artifacts, for a final deletion attempt."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT a.rel_path, s.dir FROM artifacts a JOIN sessions s ON s.id=a.session_id"
+                " WHERE a.session_id=? AND a.state='dropped'",
+                (session_id,),
+            ).fetchall()
+        return [Path(r["dir"]) / r["rel_path"] for r in rows]
 
     def pending(self, sink: str, limit: int, at_ms: int) -> list[Artifact]:
         """Deliveries for one destination that are due, oldest capture first."""

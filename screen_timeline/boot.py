@@ -21,6 +21,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from .config import state_dir
 from .durable import atomic_write_text
 
 log = logging.getLogger("screen_timeline.boot")
@@ -89,8 +90,7 @@ def package_parent() -> Path:
 
 
 def boot_script_text() -> str:
-    home = Path.home()
-    log_path = home / ".local" / "state" / "screen-timeline" / "boot.log"
+    log_path = state_dir() / "boot.log"
     return "\n".join(
         [
             TERMUX_SHEBANG,
@@ -102,6 +102,11 @@ def boot_script_text() -> str:
             f"sleep {BOOT_DELAY_S}",
             f'LOG="{log_path}"',
             'mkdir -p "$(dirname "$LOG")"',
+            # Every boot appends a few lines; keep the last megabyte so a
+            # phone that reboots every day cannot grow the file for ever.
+            'if [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 1048576 ]; then',
+            '  tail -c 524288 "$LOG" > "$LOG.cut" && mv "$LOG.cut" "$LOG"',
+            "fi",
             '"$PREFIX/bin/python" -m screen_timeline resume >> "$LOG" 2>&1',
             # The hook takes the wake lock for the recording that may start;
             # resume hands it back when nothing ends up recording.
@@ -121,6 +126,15 @@ def install_boot() -> Path:
 
 def uninstall_boot() -> bool:
     script = boot_script_path()
+    if script.exists():
+        try:
+            if BOOT_MARKER not in script.read_text(encoding="utf-8"):
+                # The name is reserved, but the file is not ours: a script
+                # the user wrote there must not be destroyed on their behalf.
+                log.warning("%s exists but was not installed by screen-timeline; leaving it alone", script)
+                return False
+        except OSError:
+            return False
     try:
         script.unlink()
     except OSError:

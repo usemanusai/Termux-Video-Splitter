@@ -12,6 +12,7 @@ name survives the power cut as well.
 from __future__ import annotations
 
 import os
+import threading
 from pathlib import Path
 from typing import Union
 
@@ -41,7 +42,9 @@ def atomic_write(path: AtomicPath, payload: bytes, mode: int | None = None) -> P
     """Replace ``path`` with ``payload`` so a crash never leaves a torn file."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    partial = target.parent / f".{target.name}.{os.getpid()}.partial"
+    # The calling thread is part of the name: two threads writing the same
+    # target must never hand each other a half-written temporary file.
+    partial = target.parent / f".{target.name}.{os.getpid()}.{threading.get_ident()}.partial"
     try:
         with open(partial, "wb") as handle:
             handle.write(payload)

@@ -50,6 +50,22 @@ from .touch import TouchEvent, TouchLogger
 
 log = logging.getLogger("screen_timeline.recorder")
 
+
+def configured_sink_names(config: Config) -> list[str]:
+    """Every destination the configuration names, enabled or not.
+
+    The queue may only forget rows for destinations the user removed
+    altogether. A destination that is merely disabled keeps its backlog:
+    deleting it would silence files that were never delivered, and leave
+    their local copies unrecyclable for ever.
+    """
+    names: list[str] = []
+    for entry in config.sinks:
+        name = entry.get("name") if isinstance(entry, dict) else None
+        if isinstance(name, str) and name:
+            names.append(name)
+    return names
+
 # How long the processing loop may go without a beat before the watchdog
 # treats it as hung. The loop wakes many times a second, so this only trips
 # on a genuine stall.
@@ -65,10 +81,10 @@ BATTERY_CHECK_S = 120.0
 STARTUP_RETRY_S = 30.0
 STARTUP_ATTEMPTS = 20
 
-# How long a candidate capture path is watched before it counts as working.
-# A real segment runs for minutes or not at all, so the probe asks for a
-# short one; reusing the segment length would make every probe wait for it.
-PROBE_SECONDS = 3
+# How long a candidate capture command is watched before it counts as
+# working: one that is still recording when the window closes is accepted,
+# one that has already exited is rejected with its own error.
+PROBE_SECONDS = 4
 
 
 @dataclass
@@ -81,9 +97,6 @@ class CapturePlan:
     rotate_after: float | None
     device: dict[str, Any]
     probe: bool = True
-    # The same command with a time limit short enough to try, so a working
-    # path returns instead of recording for the whole segment.
-    preview: Callable[[], list[str]] | None = None
 
 
 def _wake_lock(acquire: bool) -> None:
@@ -328,18 +341,13 @@ class Recorder:
             limit_s = 0 if unlimited else capture.segment_seconds
             rotate_after = None if unlimited else capture.segment_seconds - capture.overlap_ms / 1000.0
             device = {"model": facts.model, "release": facts.release, "sdk": facts.sdk, "screen": facts.screen}
-            variants = capture_command_variants(capture, limit_s)
-            previews = capture_command_variants(capture, PROBE_SECONDS)
-            # strict: the two lists are built by the same function and must
-            # stay aligned; a mismatch is a bug, not a shorter preview.
-            for command, preview in zip(variants, previews, strict=True):
+            for command in capture_command_variants(capture, limit_s):
                 yield CapturePlan(
                     method,
                     shell,
                     lambda shell=shell, command=command: shell.argv(command, binary=True),
                     rotate_after,
                     device,
-                    preview=lambda shell=shell, preview=preview: shell.argv(preview, binary=True),
                 )
 
     def _shell_for(self, method: str) -> DeviceShell | None:
@@ -360,9 +368,17 @@ class Recorder:
         return shell if shell.usable() else None
 
     def _probe_plan(self, plan: CapturePlan) -> str:
-        """Run the planned capture briefly; empty result means it works."""
+        """Run the planned capture briefly; empty result means it works.
+
+        The production command itself is probed, not a shortened preview: a
+        screenrecord build can accept a three-second time limit while
+        rejecting the production one, and a probe that validated a different
+        command would bless a path that then fails on every real segment.
+        The command is given a few seconds to prove it stays alive; one
+        that exits inside the window is rejected with its own error.
+        """
         try:
-            argv = (plan.preview or plan.argv)()
+            argv = plan.argv()
         except DeviceError as error:
             return f"{plan.method}: {error}"
         try:
@@ -372,15 +388,19 @@ class Recorder:
         except OSError as error:
             return f"{plan.method}: cannot start the capture command ({error})"
         try:
-            _, stderr = process.communicate(timeout=PROBE_SECONDS + 5.0)
+            process.wait(timeout=PROBE_SECONDS)
         except subprocess.TimeoutExpired:
+            # Still running when the window closed: the command is accepted
+            # and would have kept recording.
             process.kill()
             process.communicate()
-            return f"{plan.method}: the capture command did not stop when its time limit expired"
-        if process.returncode == 0:
             return ""
-        detail = (stderr or b"").decode("utf-8", "replace").strip().splitlines()
-        return f"{plan.method}: {' '.join(argv)} failed ({detail[-1] if detail else process.returncode})"
+        stderr = process.stderr.read() if process.stderr is not None else b""
+        process.stdout.close()
+        process.stderr.close()
+        detail = stderr.decode("utf-8", "replace").strip().splitlines()
+        verb = detail[-1] if detail else f"exit status {process.returncode}"
+        return f"{plan.method}: {' '.join(argv)} exited immediately ({verb})"
 
     def _capture_argv(self) -> list[str]:
         plan = self.plan
@@ -395,15 +415,26 @@ class Recorder:
         restarting adb daemon or a capture flag this device dislikes all
         resolve themselves without the user touching anything.
         """
+        if self._stop.is_set():
+            return
         log.warning("capture failed (%s), searching for a working path again", reason)
         try:
             plan = self._search_capture()
         except DeviceError as error:
             log.warning("no capture path is available right now: %s", error)
             return
+        if self._stop.is_set():
+            # The search with its probes can outlast a stop request; the
+            # result must not spawn new work after the shutdown began.
+            return
         previous, self.plan = self.plan, plan
         if plan.shell is not None:
             self.shell = plan.shell
+        if self.capture is not None:
+            # The new path decides the rotation: a session that started on a
+            # user command has none, but a device whose screenrecord has a
+            # hard time limit needs the overlap rotation to be seamless.
+            self.capture.update_rotation(plan.rotate_after)
         self._restart_touch_reader(previous, plan)
         log.info("capture resumed on %s", plan.method)
 
@@ -445,7 +476,7 @@ class Recorder:
             self.store = Store(directory / QUEUE_NAME)
             sinks = build_sinks(self.config.sinks)
             self.delivery = DeliveryManager(self.store, sinks)
-            discarded = self.store.remove_unknown_sinks([sink.name for sink in sinks])
+            discarded = self.store.remove_unknown_sinks(configured_sink_names(self.config))
             if discarded:
                 log.warning("discarded %d queued deliveries for destinations that no longer exist", discarded)
             self.housekeeper = Housekeeper(self.config, self.store)
@@ -613,7 +644,7 @@ def import_video(config: Config, path: str, progress: Any = None) -> dict[str, A
     frames = FrameQueue(capacity=4, drop_oldest=False)
     capture: FileCapture | None = None
     try:
-        store.remove_unknown_sinks([sink.name for sink in sinks])
+        store.remove_unknown_sinks(configured_sink_names(config))
         recover_sessions(config, store, delivery)
         capture = FileCapture(path, frames)
         delivery.start()
@@ -654,7 +685,13 @@ def import_video(config: Config, path: str, progress: Any = None) -> dict[str, A
                 progress(item.ts_ms, capture.info.duration_ms, session.stats)
         if capture.error:
             raise CaptureError(capture.error)
-        summary = session.finish(capture.info.duration_ms, "end_of_recording")
+        if capture.truncated:
+            # The decoder gave out before the file ended. Everything up to
+            # the last decoded frame is kept, and the bundle says so instead
+            # of passing the source's full duration off as covered.
+            summary = session.finish(session.last_ts_ms, "decoder_stopped_early")
+        else:
+            summary = session.finish(capture.info.duration_ms, "end_of_recording")
         summary["session_dir"] = str(session.dir)
         delivery.flush()
         names = [sink.name for sink in sinks]
