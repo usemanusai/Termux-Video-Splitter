@@ -77,7 +77,7 @@ class OpenAiVisionClient(
     fun complete(prompt: String): String {
         val body = JSONObject().apply {
             put("model", model)
-            put("max_tokens", 2000)
+            put("max_tokens", 4000)
             put(
                 "messages",
                 JSONArray().put(JSONObject().put("role", "user").put("content", prompt)),
@@ -99,9 +99,14 @@ class OpenAiVisionClient(
         }
         val text = connection.inputStream.readBytes().toString(StandardCharsets.UTF_8)
         connection.disconnect()
-        return JSONObject(text)
-            .getJSONArray("choices").getJSONObject(0)
-            .getJSONObject("message").getString("content")
+        val choice = JSONObject(text).getJSONArray("choices").getJSONObject(0)
+        val content = choice.getJSONObject("message").getString("content")
+        // Never pass truncation off silently: mark it in the output itself.
+        return if (choice.optString("finish_reason") == "length") {
+            "$content\n\n--- TRUNCATED: the model hit the output token limit; regenerate with a higher limit. ---\n"
+        } else {
+            content
+        }
     }
 
     private fun imageDataUrl(bitmap: Bitmap): String {

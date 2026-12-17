@@ -41,6 +41,7 @@ data class TouchRecord(
     val x: Float,
     val y: Float,
     val effect: String? = null,
+    val coordsKnown: Boolean = true,
 )
 
 /** The inputs the reconstructor works from: everything in the bundle, nothing else. */

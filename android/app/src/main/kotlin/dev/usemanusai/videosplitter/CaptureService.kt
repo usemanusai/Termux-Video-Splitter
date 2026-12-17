@@ -50,7 +50,7 @@ class CaptureService : Service() {
     private val ocrPending = AtomicInteger(0)
     private var visionExecutor: java.util.concurrent.ExecutorService? = null
     private var visionClient: OpenAiVisionClient? = null
-    private val visionPending = AtomicInteger(0)
+    private var visionPending = AtomicInteger(0)
     private var packedBuffer: ByteBuffer? = null
 
     /** Bumped per capture session; finalize only cleans up its own generation. */
@@ -108,6 +108,7 @@ class CaptureService : Service() {
             visionClient = OpenAiVisionClient(prefs.baseUrl, prefs.apiKey, prefs.model)
             visionExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
         }
+        visionPending = AtomicInteger(0)
 
         startForeground()
 
@@ -146,12 +147,14 @@ class CaptureService : Service() {
     }
 
     private fun poll() {
-        // Touches logged by the accessibility service land here.
+        // Touches logged by the accessibility service land here. Queued
+        // touches from before this session started are dropped, not backdated.
         for (touch in TouchSink.drain()) {
+            if (touch.tMs < startedAt) continue
             writer?.addTouch(
                 touch.tMs, touch.gesture,
-                touch.x?.let { it / screenW.coerceAtLeast(1) } ?: 0f,
-                touch.y?.let { it / screenH.coerceAtLeast(1) } ?: 0f,
+                touch.x?.let { it / screenW.coerceAtLeast(1) },
+                touch.y?.let { it / screenH.coerceAtLeast(1) },
                 effect = null,
             )
         }
@@ -258,7 +261,8 @@ class CaptureService : Service() {
                     out.toByteArray()
                 }
                 if (scaled !== bitmap) scaled.recycle()
-                visionPending.incrementAndGet()
+                val pending = visionPending
+                pending.incrementAndGet()
                 executor.submit {
                     try {
                         val decoded = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
@@ -275,7 +279,7 @@ class CaptureService : Service() {
                     } catch (t: Throwable) {
                         sessionWriter.writeVision(record.id, dev.usemanusai.videosplitter.recon.VisionAnalysis(error = "vision task failed: ${t.message}"))
                     } finally {
-                        visionPending.decrementAndGet()
+                        pending.decrementAndGet()
                     }
                 }
             }
@@ -292,6 +296,14 @@ class CaptureService : Service() {
         val endMs = System.currentTimeMillis()
         val sessionWriter = writer
         writer = null
+        // The vision pipeline belongs to this session only: detach it before
+        // finalize so a session started later on this instance gets fresh
+        // objects and an old finalize can never shut the new one down.
+        val sessionVisionClient = visionClient
+        val sessionVisionExecutor = visionExecutor
+        val sessionVisionPending = visionPending
+        visionClient = null
+        visionExecutor = null
         try {
             display?.release()
         } catch (_: Throwable) {
@@ -318,7 +330,7 @@ class CaptureService : Service() {
                         // closed guard and reported as unknowns.
                         val deadline = System.currentTimeMillis() + 120_000
                         while (
-                            (ocrPending.get() > 0 || visionPending.get() > 0) &&
+                            (ocrPending.get() > 0 || sessionVisionPending.get() > 0) &&
                             System.currentTimeMillis() < deadline
                         ) {
                             Thread.sleep(200)
@@ -326,7 +338,7 @@ class CaptureService : Service() {
                     }
                     // Optional: synthesize a clone spec from the finished
                     // reconstruction with the configured text model.
-                    val client = visionClient
+                    val client = sessionVisionClient
                     if (client != null) {
                         try {
                             val spec = CloneSpecSynthesizer.synthesize(
@@ -344,7 +356,7 @@ class CaptureService : Service() {
                 } catch (t: Throwable) {
                     status("Finalize failed: ${t.message}")
                 } finally {
-                    visionExecutor?.shutdownNow()
+                    sessionVisionExecutor?.shutdownNow()
                     if (myGeneration == generation.get()) {
                         ServiceCompat.stopForeground(this@CaptureService, ServiceCompat.STOP_FOREGROUND_REMOVE)
                         stopSelf()

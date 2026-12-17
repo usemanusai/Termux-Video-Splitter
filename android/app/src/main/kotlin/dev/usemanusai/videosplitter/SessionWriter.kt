@@ -125,8 +125,8 @@ class SessionWriter(
         )
     }
 
-    fun addTouch(tMs: Long, gesture: String, x: Float, y: Float, effect: String?) {
-        touches += TouchRecord(tMs - startedMs, gesture, x, y, effect)
+    fun addTouch(tMs: Long, gesture: String, x: Float?, y: Float?, effect: String?) {
+        touches += TouchRecord(tMs - startedMs, gesture, x ?: 0f, y ?: 0f, effect, coordsKnown = x != null && y != null)
         journalEvent(
             linkedMapOf(
                 "type" to "touch",
@@ -141,20 +141,20 @@ class SessionWriter(
     }
 
     fun writeOcr(frameId: String, text: String) {
-        if (closed) return
+        if (closed || frameId in droppedFrameIds) return
         ocrFile(frameId).writeText(text)
     }
 
     /** Stores a vision analysis both on disk (bundle) and in memory (reconstruction). */
     fun writeVision(frameId: String, analysis: dev.usemanusai.videosplitter.recon.VisionAnalysis) {
-        if (closed) return
+        if (closed || frameId in droppedFrameIds) return
         synchronized(visionByFrame) { visionByFrame[frameId] = analysis }
         File(visionDir, "$frameId.json").writeText(VisionCodec.toJson(analysis))
     }
 
     /** Stores the structured OCR layout alongside the plain text. */
     fun writeOcrLayout(frameId: String, layout: dev.usemanusai.videosplitter.recon.OcrLayout) {
-        if (closed) return
+        if (closed || frameId in droppedFrameIds) return
         synchronized(ocrLayoutByFrame) { ocrLayoutByFrame[frameId] = layout }
         val lines = layout.lines.map {
             linkedMapOf<String, Any?>(
