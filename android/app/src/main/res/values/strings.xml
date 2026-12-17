@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Screen Timeline</string>
+    <string name="start_recording">Start recording</string>
+    <string name="stop_recording">Stop and write bundle</string>
+    <string name="idle">Idle. Starting records the screen as a screenshot timeline: one frame per real change, full OCR translation, and an agent-session reconstruction.</string>
+    <string name="touch_log_description">Marks touch-activity timestamps for the Screen Timeline recorder. It only observes events and never intercepts input, so touch behaviour is unchanged.</string>
+</resources>
