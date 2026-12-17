@@ -138,6 +138,20 @@ class AgentReconstructorTest {
     }
 
     @Test
+    fun `repeated sightings of one prompt produce a single turn`() {
+        val repeated = session.copy(
+            frames = session.frames + listOf(
+                frame("f000006", 210_000, "ChatGPT\nYou: summarize the diff please"),
+                frame("f000007", 220_000, "ChatGPT\nYou: summarize the diff please"),
+            ),
+        )
+        val result = AgentReconstructor().reconstruct(repeated)
+        val turns = ConversationBuilder.build(repeated, result.signals)
+        assertEquals(1, turns.size, "turns: ${turns.map { it.prompt }}")
+        assertEquals("f000004", turns.first().promptFrameId)
+    }
+
+    @Test
     fun `the workflow graph renders states and edges as mermaid`() {
         val graph = WorkflowGraph.mermaid(session)
         assertNotNull(graph)

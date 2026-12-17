@@ -20,7 +20,13 @@ object ConversationBuilder {
     )
 
     fun build(session: SessionInput, signals: SignalExtractor.Signals): List<Turn> {
-        val prompts = signals.prompts.sortedBy { it.tMs }
+        // The same prompt can be sighted on several consecutive frames (and
+        // by more than one reader), which would split one conversation turn
+        // into many; keep the first sighting of each distinct prompt text.
+        val seen = HashSet<String>()
+        val prompts = signals.prompts
+            .sortedBy { it.tMs }
+            .filter { seen.add(it.text.trim().lowercase()) }
         if (prompts.isEmpty()) return emptyList()
         val turns = mutableListOf<Turn>()
         for ((index, prompt) in prompts.withIndex()) {
