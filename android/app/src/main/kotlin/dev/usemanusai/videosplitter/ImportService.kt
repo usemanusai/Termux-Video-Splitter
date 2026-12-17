@@ -102,6 +102,7 @@ class ImportService : Service() {
         )
         writer = sessionWriter
         startedAt = System.currentTimeMillis()
+        flushLog(sessionWriter.dir)
         // Reset per-import tracking: a stale end time from a previous import
         // on this service instance must never leak into this session.
         lastFrameMs = 0L
@@ -156,6 +157,11 @@ class ImportService : Service() {
             }
             extractor.selectTrack(track)
             val mime = format.getString(MediaFormat.KEY_MIME)!!
+            if (!FAST_DECODE) {
+                importLog.append("using safe sampling (no decoder surface)\n")
+                importVideoSafe(uri, sessionWriter)
+                return
+            }
             val width = format.getInteger(MediaFormat.KEY_WIDTH)
             val height = format.getInteger(MediaFormat.KEY_HEIGHT)
             // Very large resolutions can exceed what the decoder surface can
@@ -163,7 +169,7 @@ class ImportService : Service() {
             // sparse sampling instead of crashing the app.
             if (width > 4096 || height > 4096 || width <= 0 || height <= 0) {
                 status("Video is ${width}x${height}; using safe sparse sampling")
-                importVideoSlow(uri, sessionWriter)
+                importVideoSafe(uri, sessionWriter)
                 return
             }
             // Frames are stored at a working resolution of at most 1080 px
@@ -179,7 +185,7 @@ class ImportService : Service() {
             } catch (t: Throwable) {
                 importLog.append("ImageReader failed: ${t.message}\n")
                 status("Decoder surface unavailable (${t.message}); falling back to safe sampling")
-                importVideoSlow(uri, sessionWriter)
+                importVideoSafe(uri, sessionWriter)
                 return
             }
             val decoder = try {
@@ -187,7 +193,7 @@ class ImportService : Service() {
             } catch (t: Throwable) {
                 importLog.append("decoder creation failed: ${t.message}\n")
                 status("No decoder for $mime (${t.message}); falling back to safe sampling")
-                importVideoSlow(uri, sessionWriter)
+                importVideoSafe(uri, sessionWriter)
                 return
             }
             codec = decoder
@@ -202,7 +208,7 @@ class ImportService : Service() {
                 } catch (_: Throwable) {
                 }
                 codec = null
-                importVideoSlow(uri, sessionWriter)
+                importVideoSafe(uri, sessionWriter)
                 return
             }
             importLog.append("track=$track mime=$mime ${width}x${height}\n")
@@ -309,47 +315,74 @@ class ImportService : Service() {
      * videos, but it cannot crash on allocation and keeps the exact same
      * downstream pipeline.
      */
-    private fun importVideoSlow(uri: Uri, sessionWriter: SessionWriter) {
+    /**
+     * Safe sampling: decodes candidate frames through MediaMetadataRetriever,
+     * which never allocates a decoder output surface and therefore cannot
+     * abort the process the way a surface-backed decoder can. Runs in the
+     * isolated ":import" process, so even a native abort in the media stack
+     * cannot take the UI down.
+     */
+    private fun importVideoSafe(uri: Uri, sessionWriter: SessionWriter) {
         val retriever = android.media.MediaMetadataRetriever()
         try {
             retriever.setDataSource(applicationContext, uri)
-            val durationMs = retriever.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)
-                ?.toLongOrNull() ?: 0L
+            val durationMs = retriever.extractMetadata(
+                android.media.MediaMetadataRetriever.METADATA_KEY_DURATION,
+            )?.toLongOrNull() ?: 0L
+            importLog.append("safe sampling: duration=${durationMs}ms\n")
             if (durationMs <= 0) {
-                status("Import failed: video duration could not be read")
+                status("Import failed: the video's duration could not be read")
                 return
             }
-            val first = retriever.getFrameAtTime(0, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-            if (first == null) {
-                status("Import failed: no frame could be decoded from that video")
-                return
-            }
-            val workW = minOf(first.width, 1080)
-            val workH = first.height * workW / first.width
-            screenW = workW
-            screenH = workH
-            sessionWriter.begin(startedAt, workW, workH)
+            var workW = 0
+            var workH = 0
+            // Sample density: one candidate per second, capped so an
+            // extremely long recording still finishes in a reasonable time.
+            val stepMs = maxOf(1000L, durationMs / MAX_SAFE_SAMPLES)
             var mediaMs = 0L
-            var frames = 0L
+            var examined = 0L
+            var previousKept = -1
             while (mediaMs < durationMs && !cancelled) {
-                val frame = retriever.getFrameAtTime(mediaMs * 1000, android.media.MediaMetadataRetriever.OPTION_CLOSEST) ?: break
-                val bitmap = if (frame.width > workW) {
-                    Bitmap.createScaledBitmap(frame, workW, workH, true)
-                } else {
-                    frame
+                val frame = try {
+                    retriever.getFrameAtTime(mediaMs * 1000, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                } catch (t: Throwable) {
+                    importLog.append("frame at ${mediaMs}ms failed: ${t.message}\n")
+                    null
                 }
-                try {
-                    processFrame(bitmap, startedAt + mediaMs, sessionWriter)
-                } finally {
-                    bitmap.recycle()
-                    if (bitmap !== frame) frame.recycle()
+                if (frame != null) {
+                    if (workW == 0) {
+                        workW = minOf(frame.width, 1080)
+                        workH = frame.height * workW / frame.width
+                        screenW = workW
+                        screenH = workH
+                        importLog.append("working resolution ${workW}x$workH\n")
+                    }
+                    val bitmap = if (frame.width > workW) {
+                        Bitmap.createScaledBitmap(frame, workW, workH, true)
+                    } else {
+                        frame
+                    }
+                    try {
+                        val before = writer?.countsSummary()
+                        processFrame(bitmap, startedAt + mediaMs, sessionWriter)
+                        if (writer?.countsSummary() != before) previousKept = examined.toInt()
+                    } catch (t: Throwable) {
+                        importLog.append("process at ${mediaMs}ms failed: ${t.message}\n")
+                    } finally {
+                        bitmap.recycle()
+                        if (bitmap !== frame) frame.recycle()
+                    }
                 }
-                frames++
-                if (frames % 60 == 0L) status("Safe sampling… ${mediaMs / 1000} s of ${durationMs / 1000} s")
-                mediaMs += 1000
+                examined++
+                lastFrameMs = startedAt + mediaMs
+                if (examined % 10 == 0L) flushLog(sessionWriter.dir)
+                if (examined % 15 == 0L) {
+                    status("Safe sampling… ${mediaMs / 1000} s of ${durationMs / 1000} s (${sessionWriter.countsSummary()})")
+                }
+                mediaMs += stepMs
             }
-            if (frames > 0) lastFrameMs = startedAt + mediaMs
-            status("Safe sampling finished: $frames candidate frames examined")
+            importLog.append("safe sampling done: examined=$examined lastKeptIndex=$previousKept\n")
+            status("Safe sampling finished: examined $examined frames, ${sessionWriter.countsSummary()}")
         } finally {
             try {
                 retriever.release()
@@ -604,6 +637,15 @@ class ImportService : Service() {
         }
     }
 
+    /** Appends the in-memory log to disk immediately: a native abort mid-import
+     *  must still leave a readable trail. */
+    private fun flushLog(dir: File) {
+        try {
+            File(dir, "IMPORT-LOG.txt").writeText(importLog.toString())
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun writeImportLog(dir: File) {
         try {
             importLog.insert(0, "import ${dir.name}\n")
@@ -647,6 +689,10 @@ class ImportService : Service() {
         const val ACTION_STATUS = "dev.usemanusai.videosplitter.IMPORT_STATUS"
         const val ACTION_BUNDLE_WRITTEN = "dev.usemanusai.videosplitter.IMPORT_BUNDLE_WRITTEN"
         const val EXTRA_URI = "uri"
+        /** Fast surface decoding is opt-in: it can abort the process on some streams. */
+        const val FAST_DECODE = false
+        /** Upper bound on candidate frames examined per import. */
+        const val MAX_SAFE_SAMPLES = 3600L
         const val CHANNEL_ID = "import"
         const val NOTIFICATION_ID = 42
     }

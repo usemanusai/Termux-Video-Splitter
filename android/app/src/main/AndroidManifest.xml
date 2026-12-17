@@ -44,9 +44,12 @@
                 android:resource="@xml/touch_service_config" />
         </service>
 
+        <!-- Import runs in its own process: a native abort inside the phone's
+             media stack then kills only this worker, never the UI. -->
         <service
             android:name=".ImportService"
             android:exported="false"
+            android:process=":import"
             android:foregroundServiceType="dataSync" />
 
         <provider
