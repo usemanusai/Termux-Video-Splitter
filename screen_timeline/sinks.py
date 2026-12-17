@@ -16,6 +16,8 @@ as a temporary failure (retried with backoff) or as a permanent failure.
 
 from __future__ import annotations
 
+import datetime
+import email.utils
 import http.client
 import json
 import logging
@@ -40,6 +42,7 @@ from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
 
+from .durable import fsync_directory
 from .store import Artifact
 
 log = logging.getLogger("screen_timeline.sinks")
@@ -134,6 +137,11 @@ class Sink:
     def close(self) -> None:
         """Release connections held between batches."""
 
+    def _pause(self, error: SinkUnavailable) -> None:
+        """Record a whole-destination outage without losing verdicts already earned."""
+        self.resume_at_ms = int(time.time() * 1000 + error.retry_after_s * 1000)
+        self.last_error = str(error)
+
     def describe_location(self, session_id: str) -> str:
         """Where a session ends up at this destination, for status output."""
         return self.label
@@ -191,7 +199,16 @@ class LocalSink(Sink):
                 shutil.copyfile(item.path, partial)
                 if partial.stat().st_size != item.bytes:
                     raise OSError("copy is incomplete")
+                # The queue is about to call this delivered and the watchdog
+                # may then delete the only other copy, so the copy has to be
+                # on the storage for good before the verdict is reported.
+                handle = os.open(partial, os.O_RDONLY)
+                try:
+                    os.fsync(handle)
+                finally:
+                    os.close(handle)
                 os.replace(partial, target)
+                fsync_directory(target.parent)
                 results[item.id] = Result(True)
             except OSError as error:
                 try:
@@ -258,33 +275,60 @@ class _CommandSink(Sink):
             else:
                 present.append(item)
         for (session_id, session_dir), group in _group_by_session(present).items():
+            # An outage here must not throw away the verdicts the groups
+            # before it already earned: those files were transferred and a
+            # retry from scratch would transfer them a second time.
             try:
                 process = self._run_group(session_id, session_dir, group)
+                if process.returncode != 0:
+                    self._classify(process)
             except subprocess.TimeoutExpired:
-                raise SinkUnavailable("transfer timed out", retry_after_s=60) from None
+                error = SinkUnavailable("transfer timed out", retry_after_s=60)
+                if not results:
+                    raise error from None
+                self._pause(error)
+                break
             except OSError as error:
-                raise SinkUnavailable(f"cannot run transfer: {error}", retry_after_s=300) from error
+                wrapped = SinkUnavailable(f"cannot run transfer: {error}", retry_after_s=300)
+                if not results:
+                    raise wrapped from error
+                self._pause(wrapped)
+                break
+            except SinkUnavailable as error:
+                if not results:
+                    raise
+                self._pause(error)
+                break
             if process.returncode == 0:
                 for item in group:
                     results[item.id] = Result(True)
                 continue
-            self._classify(process)
             if len(group) == 1:
                 results[group[0].id] = Result(False, _tail(process.stderr) or f"exit status {process.returncode}")
                 continue
             # A batch failed for a reason tied to some file: send one by one
             # so a single bad file cannot hold back the others.
+            stop = False
             for item in group:
                 try:
                     single = self._run_group(session_id, session_dir, [item])
+                    if single.returncode != 0:
+                        self._classify(single)
                 except subprocess.TimeoutExpired:
                     results[item.id] = Result(False, "transfer timed out")
                     continue
+                except SinkUnavailable as error:
+                    if not results:
+                        raise
+                    self._pause(error)
+                    stop = True
+                    break
                 if single.returncode == 0:
                     results[item.id] = Result(True)
                 else:
-                    self._classify(single)
                     results[item.id] = Result(False, _tail(single.stderr) or f"exit status {single.returncode}")
+            if stop:
+                break
         return results
 
 
@@ -537,10 +581,7 @@ class HttpSink(Sink):
         if status in (401, 403):
             raise SinkUnavailable(f"{message} (check the token)", retry_after_s=300)
         if status in (408, 425, 429) or status >= 500:
-            retry_after: float | None = None
-            header = response.getheader("Retry-After", "")
-            if header.isdigit():
-                retry_after = float(header)
+            retry_after = _retry_after_s(response.getheader("Retry-After", ""))
             return Result(False, message, retry_after_s=retry_after)
         return Result(False, message, permanent=True)
 
@@ -548,7 +589,18 @@ class HttpSink(Sink):
         results: dict[int, Result] = {}
         for item in items:
             problem = _missing(item)
-            results[item.id] = problem if problem else self._upload(item)
+            if problem:
+                results[item.id] = problem
+                continue
+            try:
+                results[item.id] = self._upload(item)
+            except SinkUnavailable as error:
+                if not results:
+                    raise
+                # The uploads before the outage are done; only the rest is
+                # left queued for when the destination answers again.
+                self._pause(error)
+                break
         return results
 
     def check(self) -> str:
@@ -567,6 +619,34 @@ class HttpSink(Sink):
         if response.status >= 500:
             raise SinkError(f"the server answered HTTP {response.status}")
         return f"{base.hostname} answered HTTP {response.status}"
+
+
+def _retry_after_s(header: str) -> float | None:
+    """Seconds from a Retry-After header, or None to let the queue back off.
+
+    A delay of zero means "retry immediately" for the server but would
+    bypass the queue's exponential backoff and hammer it every second, so
+    it is treated as no advice at all. Absurdly large values are capped so
+    one hostile header cannot park the queue for days.
+    """
+    header = header.strip()
+    if not header:
+        return None
+    seconds: float | None = None
+    if header.isdigit():
+        seconds = float(header)
+    else:
+        try:
+            at = email.utils.parsedate_to_datetime(header)
+        except (TypeError, ValueError):
+            return None
+        if at is not None:
+            if at.tzinfo is None:
+                at = at.replace(tzinfo=datetime.timezone.utc)
+            seconds = (at - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+    if seconds is None or seconds <= 0:
+        return None
+    return min(seconds, 3600.0)
 
 
 def _redirect_allowed(base: urllib.parse.SplitResult, target: urllib.parse.SplitResult) -> bool:
@@ -817,18 +897,36 @@ class TelegramSink(Sink):
         chunks: list[list[Artifact]] = [frames[i : i + group_size] for i in range(0, len(frames), group_size)]
         for chunk in chunks:
             if len(chunk) >= 2 and len({self._media_type(item) for item in chunk}) == 1:
-                outcome = self._send_group(chunk)
+                try:
+                    outcome = self._send_group(chunk)
+                except SinkUnavailable as error:
+                    if not results:
+                        raise
+                    self._pause(error)
+                    return results
                 results.update(outcome)
                 if len(outcome) < len(chunk):
                     return results
             else:
                 for item in chunk:
-                    single = self._send_single(item)
+                    try:
+                        single = self._send_single(item)
+                    except SinkUnavailable as error:
+                        if not results:
+                            raise
+                        self._pause(error)
+                        return results
                     if single is None:
                         return results
                     results[item.id] = single
         for item in others:
-            single = self._send_single(item, force_document=True)
+            try:
+                single = self._send_single(item, force_document=True)
+            except SinkUnavailable as error:
+                if not results:
+                    raise
+                self._pause(error)
+                return results
             if single is None:
                 return results
             results[item.id] = single
@@ -1002,6 +1100,9 @@ class EmailSink(Sink):
 
         session_id = chosen[0].session_id
         chosen = [item for item in chosen if item.session_id == session_id]
+        # One message carries one session, so the size that decides the
+        # message-size fallback is the size of the message that is sent.
+        total = sum(item.bytes for item in chosen)
         # Items an earlier batch left waiting go to the addresses that refused
         # them; everything else goes to every configured recipient. Items with
         # different recipient sets cannot share one message.

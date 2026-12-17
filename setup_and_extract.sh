@@ -205,7 +205,9 @@ while true; do
     IFS= read -rsn1 key
 
     if [[ $key == $'\x1b' ]]; then
-        read -rsn2 key2
+        # A lone ESC must not freeze the menu: without a timeout this read
+        # blocks until two unrelated keys arrive.
+        read -rsn2 -t 0.05 key2 || true
         if [[ $key2 == "[A" ]]; then
             # Up Arrow
             ((selected--))
@@ -237,7 +239,6 @@ echo "Selected Video: $INPUT_VIDEO"
 echo "----------------------------------------------------------------"
 
 SHRINK_DIR="$WORKSPACE_DIR/shrunk"
-SHRUNK_VIDEO=""
 
 require_tools() {
     local tool
@@ -417,8 +418,12 @@ shrink_video() {
 
     src_bytes=$(stat -c%s "$src" 2>/dev/null) || { echo "Error: cannot read $src"; return 1; }
     free_bytes=$(df -PB1 "$SHRINK_DIR" | awk 'NR==2 { print $4 }')
-    if (( free_bytes < src_bytes )); then
-        echo "Error: not enough free space. Need about $(human_size "$src_bytes"), have $(human_size "$free_bytes")."
+    # Lossless output is usually larger than the source, and +faststart
+    # rewrites the finished file once more before it is renamed into place,
+    # so the peak need is roughly twice the source. Checking for only one
+    # copy would let a multi-hour encode die on a full disk at the end.
+    if (( free_bytes < src_bytes * 2 )); then
+        echo "Error: not enough free space. The encode needs about $(human_size $((src_bytes * 2))) at its peak, have $(human_size "$free_bytes")."
         return 1
     fi
 
@@ -482,20 +487,30 @@ shrink_video() {
     echo "Shrink complete: $(human_size "$src_bytes") -> $(human_size "$out_bytes")"
     awk -v a="$src_bytes" -v b="$out_bytes" 'BEGIN { printf "Size change: %.1f%% (%s)\n", (1 - b / a) * 100, (b < a ? "smaller" : "NOT smaller than source") }'
     echo "Saved to: $out"
-    SHRUNK_VIDEO="$out"
     return 0
 }
 
 extract_screenshots() {
     local src="$1" interval="$2"
-    echo "Clearing old frames..."
-    rm -f "$FRAMES_DIR"/*.jpg
+    # The new frames are extracted into a staging folder and swapped in
+    # only after ffmpeg succeeded: wiping the old set first would destroy
+    # it when the codec is unsupported, the disk fills mid-run or the user
+    # presses Ctrl-C, and the previous extraction would have to be redone
+    # from the source video.
+    local staging="$FRAMES_DIR.staging.$$"
+    rm -rf "$staging"
+    mkdir -p "$staging"
 
     echo "Extracting one frame every ${interval} ms using ffmpeg..."
-    if ! ffmpeg -y -i "$src" -vf "fps=1000/${interval}" "$FRAMES_DIR/frame_%04d.jpg"; then
-        echo "Error: frame extraction failed for $src."
+    if ! ffmpeg -y -i "$src" -vf "fps=1000/${interval}" "$staging/frame_%04d.jpg"; then
+        rm -rf "$staging"
+        echo "Error: frame extraction failed for $src. The previous frames were kept."
         return 1
     fi
+
+    echo "Swapping the new frames in..."
+    rm -rf "$FRAMES_DIR"
+    mv "$staging" "$FRAMES_DIR"
 }
 
 prompt_action
@@ -521,5 +536,14 @@ if [[ "$ACTION" == "1" || "$ACTION" == "3" ]]; then
     extract_screenshots "$INPUT_VIDEO" "$interval_ms" || exit 1
     echo ""
     echo "Frame extraction complete. Frames saved to: $FRAMES_DIR"
-    echo "You can now run: python build_dataset.py"
+    # build_dataset.py looks for its frames next to its own file, so when
+    # the package was unzipped somewhere other than the workspace folder,
+    # running it from there finds no frames. Copying the runner next to the
+    # frames keeps both documented layouts working.
+    if [ "$TIMELINE_HOME" != "$WORKSPACE_DIR" ] && [ -f "$TIMELINE_HOME/build_dataset.py" ]; then
+        cp "$TIMELINE_HOME/build_dataset.py" "$WORKSPACE_DIR/build_dataset.py"
+        echo "You can now run: python $WORKSPACE_DIR/build_dataset.py"
+    else
+        echo "You can now run: python $TIMELINE_HOME/build_dataset.py"
+    fi
 fi

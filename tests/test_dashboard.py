@@ -766,3 +766,26 @@ def test_the_handler_is_a_real_dashboard_handler():
     from http.server import BaseHTTPRequestHandler
 
     assert issubclass(Dashboard, BaseHTTPRequestHandler)
+
+
+def test_a_head_request_sends_headers_only(server):
+    """A HEAD answer must not leak its body onto a keep-alive connection."""
+    import http.client
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(_base_url())
+    connection = http.client.HTTPConnection(parts.hostname, parts.port, timeout=10)
+    try:
+        connection.request("HEAD", "/", headers={"Authorization": f"Bearer {TOKEN}"})
+        response = connection.getresponse()
+        body = response.read()
+        assert response.status == 200
+        assert body == b"", "a HEAD response carries no body"
+        assert int(response.headers["Content-Length"]) > 0
+        # The connection stays usable: the next answer begins with a status line.
+        connection.request("GET", "/help", headers={"Authorization": f"Bearer {TOKEN}"})
+        follow_up = connection.getresponse()
+        assert follow_up.status == 200
+        follow_up.read()
+    finally:
+        connection.close()

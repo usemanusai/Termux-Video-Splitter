@@ -21,6 +21,7 @@ import subprocess
 from dataclasses import dataclass
 
 from .config import CaptureConfig, state_dir
+from .durable import atomic_write_text
 
 log = logging.getLogger("screen_timeline.android")
 
@@ -34,10 +35,6 @@ _MDNS_LINE = re.compile(
     r"^(\S+)\s+(_adb(?:-tls-connect|-tls-pairing)?)\._tcp\.?\s+(\[?[0-9A-Fa-f:.]+\]?):([0-9]{2,5})\s*$"
 )
 _CONNECT_OK = re.compile(r"^(?:already )?connected to ", re.IGNORECASE)
-_CONNECT_FAILED = re.compile(
-    r"failed to connect|cannot connect|connection refused|no route to host|timed out|unable to connect",
-    re.IGNORECASE,
-)
 _PAIR_OK = re.compile(r"^Successfully paired to ", re.IGNORECASE)
 _PORT = re.compile(r"^[0-9]{2,5}$")
 _PAIR_CODE = re.compile(r"^[0-9]{6}$")
@@ -163,8 +160,9 @@ def remember_serial(serial: str) -> None:
     path = state_dir() / KNOWN_DEVICES
     serials = [serial] + [value for value in known_serials() if value != serial]
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"serials": serials[:4]}), encoding="utf-8")
+        # A battery death mid-write must cost at most the newest serial,
+        # never the whole file.
+        atomic_write_text(path, json.dumps({"serials": serials[:4]}))
     except OSError as error:
         log.warning("could not remember the adb serial: %s", error)
 
@@ -411,11 +409,6 @@ class DeviceShell:
             self.run("pkill -INT screenrecord", timeout=5)
         except DeviceError:
             pass
-
-
-def screenrecord_command(capture: CaptureConfig, time_limit_s: int) -> str:
-    """The on-device command that writes H.264 to stdout."""
-    return capture_command_variants(capture, time_limit_s)[0]
 
 
 def capture_command_variants(capture: CaptureConfig, time_limit_s: int) -> list[str]:

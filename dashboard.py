@@ -29,6 +29,7 @@ AI coding agent can consume them without further context.
 from __future__ import annotations
 
 import argparse
+import datetime
 import hashlib
 import hmac
 import io
@@ -47,7 +48,7 @@ import zipfile
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 SAFE_PART = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 # Inside a session, hidden files such as the journal (".journal.jsonl") are
@@ -114,6 +115,11 @@ def safe_bundle_parts(parts: list[str]) -> bool:
     )
 FRAME_ID = re.compile(r"^f[0-9]{6}$")
 DEFAULT_MAX_BYTES = 4 * 1024 * 1024 * 1024
+# A compressed upload is bounded by the request limit, but its unpacked
+# contents are not: a hostile archive must not be able to fill the disk
+# through the one token holder. A real session is orders of magnitude
+# smaller than this.
+UNPACKED_LIMIT_BYTES = 8 * 1024 * 1024 * 1024
 MIN_TOKEN_LENGTH = 16
 JOURNAL_NAME = ".journal.jsonl"
 OCR_DIR = "ocr"
@@ -136,6 +142,16 @@ class Session:
         started = self.manifest.get("started_at")
         if isinstance(started, str):
             return iso_to_ms(started)
+        # An imported session carries no wall-clock start, but its folder is
+        # named from the local time the import ran, so the library can still
+        # order it against the others.
+        match = re.match(r"^(\d{8}-\d{6})", self.session_id)
+        if match:
+            try:
+                moment = datetime.datetime.strptime(match.group(1), "%Y%m%d-%H%M%S")
+                return int(moment.replace(tzinfo=datetime.timezone.utc).timestamp() * 1000)
+            except ValueError:
+                pass
         return 0
 
     @property
@@ -219,6 +235,11 @@ def load_sessions(root: Path) -> list[Session]:
         return sessions
     for entry in entries:
         manifest_path = entry / "manifest.json"
+        if entry.name.startswith("."):
+            # Hidden names belong to the upload machinery: a half-arrived
+            # `.uploading` or a kept-back `.previous` must not show up as a
+            # second copy of the session while it exists.
+            continue
         if not entry.is_dir() or not manifest_path.is_file():
             continue
         try:
@@ -547,13 +568,14 @@ def unpack_session_zip(root: Path, payload: bytes | Path, replace: bool = False)
     target = root / session_id
     if target.exists() and not replace:
         raise ValueError(f"session {session_id} already exists; upload again with replace to overwrite it")
-    staging = root / f".{session_id}.uploading"
+    staging = root / f".{session_id}.uploading.{os.getpid()}.{threading.get_ident()}"
     if staging.exists():
         shutil.rmtree(staging)
     staging.mkdir(parents=True)
     # The old session is only touched after the new one is completely on disk:
     # a corrupt frame or a full disk must leave the original exactly as it was.
     backup = root / f".{session_id}.previous"
+    unpacked_bytes = 0
     try:
         for name in names:
             clean = name[len(prefix):] if prefix else name
@@ -567,13 +589,29 @@ def unpack_session_zip(root: Path, payload: bytes | Path, replace: bool = False)
             try:
                 with archive.open(name) as source, open(destination, "wb") as handle:
                     shutil.copyfileobj(source, handle)
+                    # The copy counts as received only once it is on the
+                    # storage: the phone deletes its own copy on the 201,
+                    # so a power cut must not leave a torn file behind.
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                    unpacked_bytes += handle.tell()
             except (zipfile.BadZipFile, zlib.error, EOFError) as error:
                 # A corrupt entry - a bad CRC, a broken deflate stream or a
                 # truncated one - is a client error, and it must be reported,
                 # not crash the request.
                 raise ValueError(f"corrupt entry {name!r} in the archive: {error}") from None
+            if unpacked_bytes > UNPACKED_LIMIT_BYTES:
+                raise ValueError(
+                    f"the bundle unpacks to more than {UNPACKED_LIMIT_BYTES // (1024 ** 3)} GB; "
+                    "that is far beyond what a screen timeline session produces"
+                )
         if not (staging / "manifest.json").is_file():
             raise ValueError("the unpacked session has no manifest.json")
+        staging_fd = os.open(str(staging), os.O_RDONLY)
+        try:
+            os.fsync(staging_fd)
+        finally:
+            os.close(staging_fd)
         if backup.exists():
             shutil.rmtree(backup)
         if target.exists():
@@ -664,7 +702,13 @@ def _session_rows(sessions: list[Session]) -> str:
         counts = as_dict(manifest.get("counts"))
         reason = str(manifest.get("end_reason", "unknown"))
         complete = bool(manifest.get("complete"))
-        badge_class = "ok" if complete and reason in ("stopped",) else ("warn" if reason in ("interrupted",) else "stop")
+        # A session that wrote its own ending is finished, whatever the
+        # reason was: a battery stop is a clean stop, not a crash. A source
+        # file that ended early is finished but incomplete, so it warns.
+        badge_class = (
+            "ok" if complete and reason != "decoder_stopped_early"
+            else ("warn" if reason in ("interrupted", "decoder_stopped_early") else "stop")
+        )
         duration = session.duration_ms / 1000
         ocr_dir = session.directory / OCR_DIR
         ocr_count = len(list(ocr_dir.glob("*.txt"))) if ocr_dir.is_dir() else 0
@@ -795,7 +839,8 @@ def _viewer_page(session: Session) -> str:
         "    let html = '<span class=\"muted\">' + fmt(r.t_ms) + '</span> ';",
         "    if (r.type === 'frame') {",
         "      html += '<strong>' + esc(r.class) + '</strong> <code>' + esc(r.id) + '</code> ' + (r.change_pct == null ? '' : num(r.change_pct).toFixed(2) + '% changed');",
-        "      html += '<img loading=\"lazy\" src=\"' + frameUrl(r) + '\" alt=\"' + esc(r.id) + '\">';",
+        "      if (r.file) html += '<img loading=\"lazy\" src=\"' + frameUrl(r) + '\" alt=\"' + esc(r.id) + '\">';",
+        "      else html += '<span class=\"muted\">no file in this bundle</span>';",
         "      if (r.dwell_ms != null) html += '<span class=\"muted\">stayed ' + fmt(r.dwell_ms) + '</span>';",
         "    } else if (r.type === 'touch') {",
         "      html += '<strong>' + esc(r.gesture) + '</strong> at (' + Math.round(num(r.x) * 100) + '%, ' + Math.round(num(r.y) * 100) + '%), ' + num(r.duration_ms) + ' ms, ' + esc(r.effect);",
@@ -870,7 +915,11 @@ class Dashboard(BaseHTTPRequestHandler):
         if cookie:
             self.send_header("Set-Cookie", cookie)
         self.end_headers()
-        self.wfile.write(page.encode("utf-8"))
+        if self.command != "HEAD":
+            # A HEAD answer carries the declared length and nothing else;
+            # a body would be parsed as the next request's status line on
+            # a keep-alive connection.
+            self.wfile.write(page.encode("utf-8"))
 
     def _authorized(self) -> bool:
         """Bearer token, the session cookie, or a ?token= that earns the cookie."""
@@ -1011,10 +1060,13 @@ class Dashboard(BaseHTTPRequestHandler):
             content_type = "text/plain; charset=utf-8"
         self.send_response(200)
         self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(resolved.stat().st_size))
-        self.end_headers()
-        if self.command != "HEAD":
-            with open(resolved, "rb") as handle:
+        # The size comes from the open file, not from an earlier stat: a
+        # replace upload can swap the session in between, and a declared
+        # length that disagrees with the body breaks the transfer.
+        with open(resolved, "rb") as handle:
+            self.send_header("Content-Length", str(os.fstat(handle.fileno()).st_size))
+            self.end_headers()
+            if self.command != "HEAD":
                 shutil.copyfileobj(handle, self.wfile)
 
     # ---- upload
@@ -1029,7 +1081,8 @@ class Dashboard(BaseHTTPRequestHandler):
             self._json(413, {"ok": False, "error": f"larger than the limit of {self.max_bytes} bytes"}, close=True)
             return
         content_type = self.headers.get("Content-Type", "")
-        replace = self.headers.get("X-Replace", "") == "1" or "replace=1" in urlsplit(self.path).query
+        query = parse_qs(urlsplit(self.path).query)
+        replace = self.headers.get("X-Replace", "") == "1" or query.get("replace") == ["1"]
         handle = tempfile.NamedTemporaryFile(prefix="screen-timeline-upload-", suffix=".bin", delete=False)
         upload_path = Path(handle.name)
         try:
@@ -1052,6 +1105,12 @@ class Dashboard(BaseHTTPRequestHandler):
                 session_id, _manifest = unpack_session_zip(self.root, archive_path, replace)
             except ValueError as error:
                 self._json(422, {"ok": False, "error": str(error), "sha256": digest}, close=True)
+                return
+            except OSError as error:
+                # A full disk or a failing storage layer is a server
+                # condition, not a broken archive: answer instead of
+                # dropping the connection with a traceback in the log.
+                self._json(500, {"ok": False, "error": f"could not store the session: {error}"}, close=True)
                 return
             self._json(
                 201, {"ok": True, "session_id": session_id, "bytes": archive_path.stat().st_size, "sha256": digest},
@@ -1192,7 +1251,7 @@ def clean_upload_litter(root: Path, max_age_s: float = 3600.0) -> int:
         return removed
     for entry in entries:
         name = entry.name
-        if not entry.is_dir() or not (name.startswith(".") and (name.endswith(".uploading") or name.endswith(".previous"))):
+        if not entry.is_dir() or not (name.startswith(".") and (".uploading" in name or name.endswith(".previous"))):
             continue
         try:
             if name.endswith(".previous"):

@@ -1106,3 +1106,33 @@ def test_a_partial_refusal_is_remembered_in_full_after_a_restart(tmp_path):
     waiting = restarted._pending[artifact]
     assert waiting == set(many), f"{len(waiting)} of {len(many)} refused addresses remembered"
     store.close()
+
+
+def test_retry_after_headers_translate_safely():
+    """A Retry-After of 0 must not bypass the backoff, a huge one must be capped."""
+    from screen_timeline.sinks import _retry_after_s
+
+    assert _retry_after_s("") is None
+    assert _retry_after_s("0") is None
+    assert _retry_after_s("120") == 120.0
+    assert _retry_after_s("100000") == 3600.0
+    assert _retry_after_s("nonsense") is None
+    import datetime
+
+    at = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=5)
+    header = at.strftime("%a, %d %b %Y %H:%M:%S GMT")
+    assert 200.0 < _retry_after_s(header) <= 301.0
+
+
+def test_a_telegram_outage_mid_batch_keeps_the_verdicts_already_earned(tmp_path, bot_api):
+    """Frames posted before an outage stay posted; only the rest is retried."""
+    items = make_items(tmp_path, 8)
+    sink = telegram(bot_api, group_size=4)
+    BotApi.script = [
+        (200, {"ok": True, "result": {}}),
+        (401, {"ok": False, "error_code": 401, "description": "Unauthorized"}),
+    ]
+    results = sink.send(items)
+    assert set(results) == {1, 2, 3, 4}, "the album that went out keeps its verdicts"
+    assert all(results[index].ok for index in (1, 2, 3, 4))
+    assert sink.resume_at_ms > time.time() * 1000, "the outage pauses the destination"

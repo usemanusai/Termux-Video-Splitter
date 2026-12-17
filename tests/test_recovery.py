@@ -154,3 +154,61 @@ def test_storage_pause_and_recovery_still_work_after_reopening(environment):
     assert session.stats.frames_stored == 2
     summary = session.finish(9000, "stopped")
     assert summary["end_reason"] == "stopped"
+
+
+def test_a_frame_orphaned_between_file_and_row_is_adopted(environment, home):
+    """A screenshot that a crash stranded on disk joins the bundle and the queue.
+
+    The write path is file, then queue row, then journal event. A kill in
+    the first gap used to leave a real screenshot that no delivery carried
+    and that kept the session folder from ever being pruned.
+    """
+    config, store, delivery = environment
+    session = writer(environment, "s1")
+    session.begin()
+    session.on_frame(make_frame(small(S.chat(["User: hello"])), 0))
+    session.tick(1500)
+
+    frames_dir = session.dir / "frames"
+    orphan = frames_dir / "f000099.jpg"
+    orphan.write_bytes(b"\xff\xd8fake frame bytes\xff\xd9")
+
+    recover_sessions(config, store, delivery)
+
+    events = read_journal(session.dir)
+    adopted = [e for e in events if e["type"] == "frame" and e.get("file") == "frames/f000099.jpg"]
+    assert adopted, "the adopted frame is announced in the journal"
+    assert adopted[0]["trigger"] == "recovered"
+    timeline = (session.dir / "timeline.jsonl").read_text(encoding="utf-8")
+    assert "f000099" in timeline, "the bundle's timeline includes the recovered frame"
+    artifact = [
+        row for row in store.pending("anything", 100, 10**15)
+        if row.rel_path == "frames/f000099.jpg"
+    ]
+    assert not artifact, "with no destinations the file stays ready, not queued"
+
+
+def test_a_frame_orphaned_between_row_and_journal_is_adopted(environment, home):
+    """A queued delivery whose frame the timeline never mentioned is repaired."""
+    config, store, delivery = environment
+    session = writer(environment, "s1")
+    session.begin()
+    session.on_frame(make_frame(small(S.chat(["User: hello"])), 0))
+    session.tick(1500)
+    # Remove the journal's frame event the way the crash window left it:
+    # the file and the queue row exist, the timeline never heard of it.
+    journal_path = session.dir / ".journal.jsonl"
+    lines = [
+        line for line in journal_path.read_text(encoding="utf-8").splitlines(keepends=True)
+        if '"type":"frame"' not in line.replace(" ", "")
+    ]
+    journal_path.write_text("".join(lines), encoding="utf-8")
+
+    recover_sessions(config, store, delivery)
+
+    events = read_journal(session.dir)
+    adopted = [e for e in events if e["type"] == "frame"]
+    assert adopted, "the journaled-less frame is announced again"
+    assert adopted[0]["trigger"] == "recovered"
+    timeline = (session.dir / "timeline.jsonl").read_text(encoding="utf-8")
+    assert "f000001" in timeline, "the bundle mentions the file its queue carries"

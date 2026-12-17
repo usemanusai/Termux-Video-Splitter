@@ -181,6 +181,9 @@ def test_probe_video_interpolates_unreadable_timestamps(monkeypatch):
         def __init__(self):
             self.lines = ["0.000,0.000,K", "N/A,N/A,K", "0.100,0.066,K"]
 
+        def readline(self):
+            return self.lines.pop(0) if self.lines else ""
+
         def __iter__(self):
             return self
 
@@ -230,6 +233,9 @@ def test_probe_video_interpolates_in_seconds_not_milliseconds(monkeypatch):
             # The first and last frames have no readable pts: both fallbacks run.
             self.lines = ["N/A,N/A,K", "0.000,0.000,K", "0.100,0.100,K", "N/A,N/A,K"]
 
+        def readline(self):
+            return self.lines.pop(0) if self.lines else ""
+
         def __iter__(self):
             return self
 
@@ -278,6 +284,10 @@ def test_probe_video_gives_up_on_a_hung_index(monkeypatch):
     monkeypatch.setattr(capture_module.subprocess, "run", fake_run)
 
     class SlowStdout:
+        def readline(self):
+            time_module.sleep(0.02)
+            return "1.0,1.0,K\n"
+
         def __iter__(self):
             return self
 

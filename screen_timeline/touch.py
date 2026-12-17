@@ -239,14 +239,30 @@ class ClockMapper:
         self._offset_ms: float | None = None
         self._refresh_ms = refresh_ms
         self._window_start = 0
+        self._higher_run = 0
 
     def observe(self, stamp_s: float, arrival_ms: int) -> None:
         candidate = arrival_ms - stamp_s * 1000.0
         if self._offset_ms is None or arrival_ms - self._window_start > self._refresh_ms:
             self._offset_ms = candidate
             self._window_start = arrival_ms
+            self._higher_run = 0
         elif candidate < self._offset_ms:
             self._offset_ms = candidate
+            self._higher_run = 0
+        elif candidate > self._offset_ms + 5.0:
+            # The wall clock can step forward (an NTP sync shortly after
+            # boot). One observation above the stored offset is noise, but a
+            # run of them is the step: without adopting it, every touch
+            # would carry a stamp minutes behind the frames until the whole
+            # refresh window had passed.
+            self._higher_run += 1
+            if self._higher_run >= 10:
+                self._offset_ms = candidate
+                self._window_start = arrival_ms
+                self._higher_run = 0
+        else:
+            self._higher_run = 0
 
     def to_wall_ms(self, stamp_s: float) -> int:
         if self._offset_ms is None:
@@ -324,6 +340,10 @@ class TouchLogger:
                     self._stop.wait(backoff)
                     backoff = min(30.0, backoff * 2)
                     continue
+                if self._stop.is_set():
+                    # A stop that landed while the discovery ran must not be
+                    # answered with a freshly spawned event reader.
+                    break
                 backoff = 1.0
             mapper = ClockMapper()
             tracker = GestureTracker(self.device, mapper.to_wall_ms)
@@ -354,6 +374,7 @@ class TouchLogger:
                     except Exception:  # noqa: BLE001 - a logging failure must not stop capture
                         log.exception("touch callback failed")
             self._process.wait()
+            self._process = None
             if self._stop.is_set():
                 break
             if not self._reconnect.is_set():

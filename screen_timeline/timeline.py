@@ -348,6 +348,8 @@ def render_timeline_md(summary: dict[str, Any], timeline: list[dict[str, Any]]) 
                 what = "first screen"
             elif record["trigger"] == "resized":
                 what = "screen size changed"
+            elif record["trigger"] == "recovered":
+                what = "frame recovered after an interruption; the recording gap around it is not covered"
             else:
                 what = f"{record['change_pct']:g} % of the screen changed"
                 region = _region_text(record.get("region"))
@@ -398,6 +400,13 @@ def render_timeline_md(summary: dict[str, Any], timeline: list[dict[str, Any]]) 
                 f"- `{stamp}` storing paused for {duration_label(record['duration_ms'])} because free space was "
                 f"critically low. {record['frames_not_stored']} frame(s) were not stored."
             )
+        elif kind == "battery_stop":
+            percent = record.get("percent")
+            level = f" at {percent} %" if percent is not None else ""
+            lines.append(
+                f"- `{stamp}` the recorder shut itself down{level}: the battery was draining and reached its "
+                "stop threshold, so the session ended cleanly while there was still power to write the bundle."
+            )
     return "\n".join(lines) + "\n"
 
 
@@ -443,6 +452,13 @@ def render_readme(summary: dict[str, Any]) -> str:
     )
     if not summary.get("complete", True):
         facts.append("- The recording was interrupted before a clean stop. Everything up to the interruption is here.")
+    elif summary.get("end_reason") == "decoder_stopped_early":
+        facts.append(
+            "- The source file could not be read to its end: the decoder stopped early, so everything after "
+            "the last entry below is missing from this bundle."
+        )
+    elif summary.get("end_reason") == "battery low":
+        facts.append("- The session ended on its own because the battery reached the configured stop threshold.")
 
     time_fields = (
         "`t_ms` is milliseconds since the session started. `time` is the same instant as a UTC wall-clock time."

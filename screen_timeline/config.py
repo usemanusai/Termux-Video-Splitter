@@ -10,10 +10,11 @@ from __future__ import annotations
 import json
 import os
 import re
-import tempfile
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
+
+from .durable import atomic_write_text
 
 CONFIG_VERSION = 1
 
@@ -163,6 +164,10 @@ def _coerce(section: str, name: str, default: Any, value: Any, problems: list[st
     elif isinstance(default, int):
         if isinstance(value, int) and not isinstance(value, bool):
             return value
+        if isinstance(value, float) and value.is_integer():
+            # A hand-edited file may spell a whole number as 400.0; JSON
+            # makes it a float and the value is exactly representable.
+            return int(value)
     elif isinstance(default, float):
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             return float(value)
@@ -233,6 +238,9 @@ def validate(config: Config) -> list[str]:
         problems.append("detection.min_change_burst: must not be smaller than detection.min_change_settled")
     _check_range(problems, "detection.ignore_top", det.ignore_top, 0.0, 0.45)
     _check_range(problems, "detection.ignore_bottom", det.ignore_bottom, 0.0, 0.45)
+    if det.ignore_top + det.ignore_bottom > 0.9:
+        problems.append("detection: the ignored top and bottom bands leave almost nothing to analyse; "
+                        "a screen that is ignored almost everywhere cannot be told to have changed")
     for index, region in enumerate(det.ignore_regions):
         label = f"detection.ignore_regions[{index}]"
         if (
@@ -366,20 +374,10 @@ def save(config: Config, path: Path | None = None) -> Path:
     except OSError:
         pass
     payload = json.dumps(config.to_dict(), indent=2, sort_keys=False) + "\n"
-    fd, temp_name = tempfile.mkstemp(prefix=".config-", suffix=".tmp", dir=str(target.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(temp_name, 0o600)
-        os.replace(temp_name, target)
-    except BaseException:
-        try:
-            os.unlink(temp_name)
-        except OSError:
-            pass
-        raise
+    # The same crash-safe write the recorder uses for its own state: the
+    # file is fsynced and the directory entry is flushed, so a battery that
+    # dies during a settings change cannot leave a torn configuration.
+    atomic_write_text(target, payload, mode=0o600)
     return target
 
 

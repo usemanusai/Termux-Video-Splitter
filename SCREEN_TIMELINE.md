@@ -136,7 +136,14 @@ did not happen:
   flushed too. There is never a half-written screenshot.
 - The delivery queue is SQLite in WAL mode with `synchronous=FULL`: a delivery confirmed to a destination is
   still confirmed after a power cut, so a confirmed file is the only kind the local cleanup will ever delete.
-- The bundle documents and the status file are written the same atomic way.
+- The bundle documents, the status file, the settings file and the remembered ADB serial are written the
+  same atomic way.
+- Copies that leave the phone are made durable before they are confirmed: the local-folder destination
+  fsyncs its copy, the HTTP receiver fsyncs the stored file and its directory entry, and the dashboard
+  fsyncs every unpacked file before the session is moved into place. A confirmation the phone acted on
+  cannot be undone by a power cut on the receiving machine.
+- A frame that a crash caught between writing the file, the queue row and the journal is adopted on the
+  next finalisation: it lands in the bundle and the delivery queue instead of being stranded on disk.
 
 Recovery happens on the next start, automatically: sessions a previous run left open are finalised with the
 end reason `interrupted`, their bundles are written and queued for every destination, and held frames are
@@ -151,8 +158,9 @@ removing the hook with `python -m screen_timeline uninstall-boot`.
 
 A battery that drains while recording is stopped cleanly before the phone dies: when `termux-battery-status`
 reports the configured percentage (default 5, `capture.battery_stop_percent`) while discharging, the
-recorder writes a `battery_stop` event into the timeline, finishes the session with that reason, and starts
-delivering while there is still power to do it.
+recorder writes a `battery_stop` event into the timeline, finishes the session with the end reason
+`battery low` (a complete session, marked as a deliberate stop), and starts delivering while there is
+still power to do it.
 
 ## The bundle
 

@@ -64,6 +64,13 @@ class Analyzer:
                 int(y0 * self.small_h) : int(np.ceil(y1 * self.small_h)),
                 int(x0 * self.small_w) : int(np.ceil(x1 * self.small_w)),
             ] = False
+        if not mask.any():
+            # With nothing left to compare, every difference divides by one
+            # pixel and encoder noise reads as a change across the whole
+            # screen. This is a broken configuration, not a small canvas.
+            raise ValueError(
+                "the ignored regions cover the whole analysed screen; leave something to analyse"
+            )
         self._ignored = ~mask
         self._has_ignored = bool(self._ignored.any())
         self.valid_pixels = max(1, int(mask.sum()))
