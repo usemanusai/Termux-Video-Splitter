@@ -99,6 +99,9 @@ class ImportService : Service() {
         )
         writer = sessionWriter
         startedAt = System.currentTimeMillis()
+        // Reset per-import tracking: a stale end time from a previous import
+        // on this service instance must never leak into this session.
+        lastFrameMs = 0L
         var failure: String? = null
         Thread {
             try {
