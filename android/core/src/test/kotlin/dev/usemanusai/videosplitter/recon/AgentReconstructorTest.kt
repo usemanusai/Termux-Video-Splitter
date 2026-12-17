@@ -2,6 +2,7 @@ package dev.usemanusai.videosplitter.recon
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class AgentReconstructorTest {
@@ -119,6 +120,33 @@ class AgentReconstructorTest {
         assertEquals(1, result.untranslatedFrames)
         assertTrue(result.unknowns.any { it.contains("failed their vision analysis") })
         assertTrue(result.unknowns.any { it.contains("neither OCR text nor a vision translation") })
+    }
+
+    @Test
+    fun `conversation turns pair prompts with what followed`() {
+        val result = AgentReconstructor().reconstruct(session)
+        val turns = ConversationBuilder.build(session, result.signals)
+        assertEquals(1, turns.size)
+        val turn = turns.first()
+        assertEquals("summarize the diff please", turn.prompt.takeLast(25))
+        assertEquals("f000004", turn.promptFrameId)
+        assertTrue(turn.frameIds.contains("f000004"))
+        assertTrue(turn.endMs >= turn.startMs)
+        val jsonl = ConversationBuilder.toJsonl(turns)
+        assertTrue(jsonl.contains("\"conversation_turn\""))
+        assertTrue(jsonl.contains("\"prompt\""))
+    }
+
+    @Test
+    fun `the workflow graph renders states and edges as mermaid`() {
+        val graph = WorkflowGraph.mermaid(session)
+        assertNotNull(graph)
+        graph!!
+        assertTrue(graph.startsWith("flowchart TD"))
+        assertTrue(graph.contains("f000001["))
+        assertTrue(graph.contains("-->"))
+        // Single-state sessions render no graph at all.
+        assertEquals(null, WorkflowGraph.mermaid(session.copy(frames = session.frames.take(1))))
     }
 
     @Test

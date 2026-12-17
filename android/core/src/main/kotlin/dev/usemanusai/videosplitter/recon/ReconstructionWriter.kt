@@ -204,6 +204,30 @@ object ReconstructionWriter {
         }
         out += "\n"
 
+        // Conversation timeline: prompts paired with what followed.
+        val turns = ConversationBuilder.build(session, result.signals)
+        out += "## Conversation\n"
+        out += "\n"
+        if (turns.isEmpty()) {
+            out += "No user prompt was visible in the translated frames.\n"
+        } else {
+            for (turn in turns) {
+                out += "${turn.index}. At ${Times.offset(turn.startMs, session.startedMs)} (`${turn.promptFrameId}`): “${turn.prompt.take(200)}”\n"
+                out += "   - ${turn.frameIds.size} frames, ${turn.toolCalls.size} tool calls, ${turn.thinkingCount} thinking spans until ${Times.offset(turn.endMs, session.startedMs)}\n"
+            }
+            out += "\n"
+            out += "Machine-readable form: `conversation.jsonl` in this bundle.\n"
+        }
+        out += "\n"
+
+        // Workflow graph: states and returns as a mermaid flowchart.
+        WorkflowGraph.mermaid(session)?.let { graph ->
+            out += "## Workflow graph\n"
+            out += "\n"
+            out += "```mermaid\n$graph```\n"
+            out += "\n"
+        }
+
         out += "## What could not be determined\n"
         out += "\n"
         if (result.unknowns.isEmpty()) {
