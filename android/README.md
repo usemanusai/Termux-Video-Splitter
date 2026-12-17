@@ -57,5 +57,33 @@ apksigner sign --ks your.keystore --out ScreenTimeline.apk aligned.apk
 
 - Touch logging on-device (the Termux recorder still covers this over ADB or
   root); the bundle format already carries touches when present.
+
+## Vision translation (optional)
+
+Beyond the always-on offline OCR, the app can send every stored screenshot to
+an OpenAI-compatible vision endpoint (OpenAI, OpenRouter, or a local server
+speaking the chat-completions schema). Configure it in the app's **Vision
+settings** screen: base URL, model (default `gpt-4o-mini`), and API key. The
+key is stored only in the app's private preferences, is never logged, and is
+never written into a session bundle — `manifest.json` records only the model
+name and that vision was enabled.
+
+Per state frame the vision pass returns structured JSON: the harness shown on
+screen, a summary, the complete visible text transcribed (expanded thinking
+panels included), notable UI elements, and visible/offered actions. The
+reconstruction fuses the two reads per frame:
+
+- harness attribution uses whichever read scored higher (OCR signatures vs the
+  model's harness identification),
+- tool calls, thinking spans and prompts are mined from both the OCR text and
+  the vision transcription,
+- each frame's translation file gets a "Vision translation" section, and
+- frames whose vision call failed fall back to OCR and are reported in the
+  reconstruction's "what could not be determined" section.
+
+Cost and bandwidth scale with the number of stored state frames, not with the
+recording's length — the change detector already deduplicates unchanged
+screens. Frames are analyzed serially in the background during recording, and
+finalize waits (bounded) for stragglers before writing the bundle.
 - Reconstruction quality depends on the OCR text; frames where OCR read
   nothing are reported as untranslated unknowns rather than invented.
