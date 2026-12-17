@@ -1,0 +1,126 @@
+package dev.usemanusai.videosplitter.timeline
+
+import kotlin.math.abs
+import kotlin.random.Random
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+
+class FrameChangeDetectorTest {
+
+    private fun signature(seed: Int, width: Int = 32, height: Int = 32): FrameChangeDetector.Signature {
+        val rng = Random(seed)
+        return FrameChangeDetector.Signature(width, height, IntArray(width * height) { rng.nextInt(256) })
+    }
+
+    private fun shifted(signature: FrameChangeDetector.Signature, amount: Int): FrameChangeDetector.Signature {
+        val pixels = signature.pixels.map { (it + amount).coerceIn(0, 255) }.toIntArray()
+        return FrameChangeDetector.Signature(signature.width, signature.height, pixels)
+    }
+
+    @Test
+    fun `first frame is kept as a state`() {
+        val detector = FrameChangeDetector()
+        val decision = detector.onFrame(0, signature(1))
+        assertTrue(decision is FrameChangeDetector.Decision.State)
+        assertEquals(1, detector.stored.size)
+    }
+
+    @Test
+    fun `an unchanged screen stores nothing`() {
+        val detector = FrameChangeDetector()
+        detector.onFrame(0, signature(1))
+        val sig = signature(1)
+        for (t in 250L..5000L step 250L) {
+            val decision = detector.onFrame(t, sig)
+            assertTrue(decision is FrameChangeDetector.Decision.Noise, "expected Noise at $t, got $decision")
+        }
+        assertEquals(1, detector.stored.size)
+    }
+
+    @Test
+    fun `a settled change keeps a new state`() {
+        val detector = FrameChangeDetector()
+        detector.onFrame(0, signature(1))
+        val changed = signature(2)
+        // The excursion just began: nothing stored yet.
+        assertTrue(detector.onFrame(1000, changed) is FrameChangeDetector.Decision.Noise)
+        // After 500 ms of stillness the change has settled into a state.
+        val decision = detector.onFrame(1500, changed)
+        assertTrue(decision is FrameChangeDetector.Decision.State, "got $decision")
+        assertEquals(2, detector.stored.size)
+    }
+
+    @Test
+    fun `continuous activity keeps one sample per burst interval`() {
+        val detector = FrameChangeDetector()
+        detector.onFrame(0, signature(1))
+        var seed = 1
+        var t = 0L
+        var samples = 0
+        // Keep the screen changing for 5 seconds with a new content every 250 ms.
+        for (i in 1..20) {
+            t += 250
+            seed += 100
+            when (val d = detector.onFrame(t, signature(seed))) {
+                is FrameChangeDetector.Decision.Sample -> samples++
+                else -> Unit
+            }
+        }
+        assertTrue(samples >= 4, "expected at least 4 samples in 5 s of activity, got $samples")
+    }
+
+    @Test
+    fun `a return to a stored screen is reported as a return`() {
+        val detector = FrameChangeDetector(DetectionConfig(anchorWindow = 12))
+        val first = signature(1)
+        detector.onFrame(0, first)
+        val second = signature(2)
+        detector.onFrame(1000, second)
+        detector.onFrame(1400, second) // settle into the second screen
+        val back = detector.onFrame(3000, first)
+        assertTrue(back is FrameChangeDetector.Decision.Return, "got $back")
+        assertEquals("f000001", (back as FrameChangeDetector.Decision.Return).sameAsFrameId)
+        assertEquals(2, detector.stored.size)
+    }
+
+    @Test
+    fun `tiny regular changes are noise, not content`() {
+        val detector = FrameChangeDetector()
+        val base = signature(1)
+        detector.onFrame(0, base)
+        val blink = shifted(base, 6) // below the content threshold
+        assertTrue(detector.onFrame(500, blink) is FrameChangeDetector.Decision.Noise)
+        assertEquals(1, detector.stored.size)
+    }
+
+    @Test
+    fun `a short excursion away is a transient and its frames are dropped`() {
+        val detector = FrameChangeDetector()
+        val first = signature(1)
+        detector.onFrame(0, first)
+        val excursion = signature(2)
+        assertTrue(detector.onFrame(1000, excursion) is FrameChangeDetector.Decision.Noise)
+        assertTrue(detector.onFrame(2100, excursion) is FrameChangeDetector.Decision.State)
+        assertEquals(2, detector.stored.size)
+        val back = detector.onFrame(2400, first)
+        assertTrue(back is FrameChangeDetector.Decision.Return, "got $back")
+        // The excursion lasted under 4 s: its frame is retracted.
+        assertEquals(listOf("f000002"), detector.retractTransient("f000001", 2400))
+        assertEquals(1, detector.stored.size)
+    }
+
+    @Test
+    fun `a long excursion is kept even when the screen returns`() {
+        val detector = FrameChangeDetector()
+        val first = signature(1)
+        detector.onFrame(0, first)
+        val excursion = signature(2)
+        detector.onFrame(1000, excursion)
+        detector.onFrame(20000, excursion) // settle after a long time away
+        val back = detector.onFrame(21000, first)
+        assertTrue(back is FrameChangeDetector.Decision.Return)
+        assertTrue(detector.retractTransient("f000001", 21000).isEmpty())
+        assertEquals(2, detector.stored.size)
+    }
+}

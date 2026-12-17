@@ -1,0 +1,95 @@
+package dev.usemanusai.videosplitter.recon
+
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+
+class AgentReconstructorTest {
+
+    private fun frame(id: String, tMs: Long, text: String?, frameClass: String = "state") =
+        FrameRecord(id = id, tMs = tMs, frameClass = frameClass, file = "frames/$id.jpg", ocrText = text)
+
+    private val session = SessionInput(
+        sessionId = "20261217-140000",
+        startedMs = 0,
+        endedMs = 300_000,
+        endReason = "stopped",
+        frames = listOf(
+            frame("f000001", 0, "Termux\n$ git status\n$ rg 'def main' src"),
+            frame("f000002", 20_000, "Claude Code\nThinking...\nI will run the tests now\n$ pytest -q"),
+            frame("f000003", 40_000, "Claude Code\nThought for 4s\nedited src/auth.py\n$ git commit -m fix"),
+            frame("f000004", 200_000, "ChatGPT\nYou: summarize the diff please"),
+            frame("f000005", 250_000, null, frameClass = "sample"),
+        ),
+        touches = listOf(TouchRecord(19_000, "tap", 0.5f, 0.5f, "screen_changed")),
+    )
+
+    @Test
+    fun `identifies the primary harness with evidence`() {
+        val result = AgentReconstructor().reconstruct(session)
+        assertEquals("claude-code", result.primary?.harness?.id)
+        assertTrue(result.primary!!.evidenceFrameIds.contains("f000002"))
+        // The Termux shell and ChatGPT were also honestly visible on screen.
+        assertEquals(
+            listOf("termux", "chatgpt"),
+            result.harnesses.filter { it !== result.primary }.map { it.harness.id },
+        )
+    }
+
+    @Test
+    fun `extracts tool calls with their frames`() {
+        val result = AgentReconstructor().reconstruct(session)
+        val tools = result.signals.toolCalls.map { it.tool }
+        assertTrue("git" in tools)
+        assertTrue("rg" in tools)
+        assertTrue("pytest" in tools)
+        val commit = result.signals.toolCalls.first { it.tool == "git" && it.command.contains("commit") }
+        assertEquals("f000003", commit.frameId)
+    }
+
+    @Test
+    fun `detects thinking spans`() {
+        val result = AgentReconstructor().reconstruct(session)
+        val indicators = result.signals.thinking.map { it.indicator }
+        assertTrue(indicators.any { it.startsWith("Thinking") }, "indicators: $indicators")
+        assertTrue(indicators.any { it.startsWith("Thought for") }, "indicators: $indicators")
+    }
+
+    @Test
+    fun `splits workflow steps on harness change and gaps`() {
+        val result = AgentReconstructor().reconstruct(session)
+        assertTrue(result.steps.size >= 2, "steps: ${result.steps.map { it.harnessId }}")
+        assertEquals("termux", result.steps.first().harnessId)
+        assertTrue(result.steps.any { it.harnessId == "claude-code" })
+    }
+
+    @Test
+    fun `counts untranslated frames and reports them as unknowns`() {
+        val withGap = session.copy(
+            frames = session.frames.map {
+                if (it.id == "f000003") it.copy(ocrText = null) else it
+            },
+        )
+        val result = AgentReconstructor().reconstruct(withGap)
+        assertEquals(1, result.untranslatedFrames)
+        assertTrue(result.unknowns.any { it.contains("1 of 4 state frames have no OCR text") })
+    }
+
+    @Test
+    fun `writers emit parseable trace lines and markdown`() {
+        val result = AgentReconstructor().reconstruct(session)
+        val jsonl = ReconstructionWriter.agentTraceJsonl(session, result)
+        val events = jsonl.trim().lines().map { Json.encode(mapOf("k" to it)) }
+        assertTrue(events.isNotEmpty())
+        assertTrue(jsonl.contains("\"harness\""))
+        assertTrue(jsonl.contains("\"tool_call\""))
+        val md = ReconstructionWriter.reconstructionMarkdown(session, result)
+        assertTrue(md.contains("## Harness"))
+        assertTrue(md.contains("Claude Code"))
+        assertTrue(md.contains("## Tools used"))
+        val translation = ReconstructionWriter.translationMarkdown(session, result)
+        assertTrue(translation.contains("f000001"))
+        val perFrame = ReconstructionWriter.frameTranslation(session, session.frames[1], result)
+        assertTrue(perFrame.contains("pytest"))
+    }
+}

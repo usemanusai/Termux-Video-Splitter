@@ -1,0 +1,121 @@
+package dev.usemanusai.videosplitter
+
+import android.app.Activity
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.widget.ArrayAdapter
+import android.widget.Button
+import android.widget.ListView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
+import java.io.File
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var status: TextView
+    private lateinit var sessionsList: ListView
+
+    private val stateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            status.text = intent.getStringExtra(CaptureService.EXTRA_STATUS) ?: status.text
+            if (intent.action == CaptureService.ACTION_BUNDLE_WRITTEN) refreshSessions()
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
+        status = findViewById(R.id.status)
+        sessionsList = findViewById(R.id.sessions)
+
+        findViewById<Button>(R.id.start).setOnClickListener { startCapture() }
+        findViewById<Button>(R.id.stop).setOnClickListener {
+            startService(Intent(this, CaptureService::class.java).setAction(CaptureService.ACTION_STOP))
+        }
+
+        sessionsList.setOnItemClickListener { _, _, position, _ ->
+            val file = sessions()[position]
+            shareBundle(file)
+        }
+        refreshSessions()
+
+        registerReceiver(stateReceiver, IntentFilter().apply {
+            addAction(CaptureService.ACTION_STATUS)
+            addAction(CaptureService.ACTION_BUNDLE_WRITTEN)
+        }, if (Build.VERSION.SDK_INT >= 33) Context.RECEIVER_NOT_EXPORTED else 0)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        status.text = CaptureService.lastStatus ?: status.text
+        refreshSessions()
+    }
+
+    override fun onDestroy() {
+        unregisterReceiver(stateReceiver)
+        super.onDestroy()
+    }
+
+    private fun startCapture() {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 2)
+            return
+        }
+        val manager = getSystemService(android.media.projection.MediaProjectionManager::class.java)
+        @Suppress("DEPRECATION")
+        startActivityForResult(manager.createScreenCaptureIntent(), REQUEST_CAPTURE)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQUEST_CAPTURE && resultCode == Activity.RESULT_OK && data != null) {
+            val intent = Intent(this, CaptureService::class.java)
+                .setAction(CaptureService.ACTION_START)
+                .putExtra(CaptureService.EXTRA_RESULT_CODE, resultCode)
+                .putExtra(CaptureService.EXTRA_RESULT_DATA, data)
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(intent) else startService(intent)
+        }
+    }
+
+    private fun sessionsDir(): File = getExternalFilesDir(null)?.resolve("sessions")?.apply { mkdirs() }
+        ?: File(filesDir, "sessions").apply { mkdirs() }
+
+    private fun sessions(): List<File> =
+        sessionsDir().listFiles { f -> f.isDirectory }?.sortedByDescending { it.name } ?: emptyList()
+
+    private fun refreshSessions() {
+        val items = sessions().map { dir ->
+            val frames = dir.resolve("frames").listFiles()?.size ?: 0
+            val reconstruction = if (dir.resolve("RECONSTRUCTION.md").exists()) " ✓ reconstructed" else ""
+            "${dir.name} — $frames frames$reconstruction"
+        }
+        sessionsList.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, items)
+    }
+
+    private fun shareBundle(dir: File) {
+        val zip = File(cacheDir, "${dir.name}.zip")
+        ZipUtil.zipDirectory(dir, zip)
+        val uri: Uri = FileProvider.getUriForFile(this, "$packageName.files", zip)
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "application/zip"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        startActivity(Intent.createChooser(send, "Share session bundle"))
+    }
+
+    private companion object {
+        const val REQUEST_CAPTURE = 1
+    }
+}
