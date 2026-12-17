@@ -103,6 +103,7 @@ class MainActivity : AppCompatActivity() {
         status.text = when {
             lastCrash != null -> lastCrash
             CaptureService.lastStatus != null -> CaptureService.lastStatus
+            StatusStore.read(this) != null -> StatusStore.read(this)!!
             else -> status.text
         }
         refreshSessions()

@@ -16,13 +16,14 @@ import java.io.StringWriter
  */
 object CrashReporter {
 
-    fun crashFile(activity: Activity): File =
-        (activity.getExternalFilesDir(null) ?: activity.filesDir).resolve("crash-last.txt")
+    fun crashFile(context: android.content.Context): File =
+        (context.getExternalFilesDir(null) ?: context.filesDir).resolve("crash-last.txt")
 
-    fun install(activity: Activity) {
+    /** Installs the handler in whichever process calls it (UI or ":import"). */
+    fun install(context: android.content.Context) {
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         if (previous is RecordingHandler) return
-        Thread.setDefaultUncaughtExceptionHandler(RecordingHandler(previous, crashFile(activity)))
+        Thread.setDefaultUncaughtExceptionHandler(RecordingHandler(previous, crashFile(context)))
     }
 
     /** One-line summary of the previous crash or abnormal exit, if any. */

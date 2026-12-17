@@ -59,6 +59,13 @@ class ImportService : Service() {
     @Volatile
     private var cancelled = false
 
+    override fun onCreate() {
+        super.onCreate()
+        // The worker process needs its own recorder: a Java crash here is
+        // invisible to the UI process otherwise.
+        CrashReporter.install(this)
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -341,14 +348,28 @@ class ImportService : Service() {
             val stepMs = maxOf(1000L, durationMs / MAX_SAFE_SAMPLES)
             var mediaMs = 0L
             var examined = 0L
+            var approximateFrames = 0L
             var previousKept = -1
             while (mediaMs < durationMs && !cancelled) {
+                // OPTION_CLOSEST decodes the frame nearest the requested time,
+                // so the timestamp we record for it is the time it really was
+                // on screen. A keyframe-only fallback is used when exact
+                // decoding fails, and that approximation is logged.
+                var exact = true
                 val frame = try {
+                    retriever.getFrameAtTime(mediaMs * 1000, android.media.MediaMetadataRetriever.OPTION_CLOSEST)
+                } catch (t: Throwable) {
+                    importLog.append("exact frame at ${mediaMs}ms failed: ${t.message}\n")
+                    exact = false
+                    null
+                } ?: try {
+                    exact = false
                     retriever.getFrameAtTime(mediaMs * 1000, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                 } catch (t: Throwable) {
-                    importLog.append("frame at ${mediaMs}ms failed: ${t.message}\n")
+                    importLog.append("keyframe at ${mediaMs}ms failed: ${t.message}\n")
                     null
                 }
+                if (frame != null && !exact) approximateFrames++
                 if (frame != null) {
                     if (workW == 0) {
                         workW = minOf(frame.width, 1080)
@@ -381,7 +402,9 @@ class ImportService : Service() {
                 }
                 mediaMs += stepMs
             }
-            importLog.append("safe sampling done: examined=$examined lastKeptIndex=$previousKept\n")
+            importLog.append(
+                "safe sampling done: examined=$examined approximate=$approximateFrames lastKeptIndex=$previousKept\n",
+            )
             status("Safe sampling finished: examined $examined frames, ${sessionWriter.countsSummary()}")
         } finally {
             try {
@@ -679,6 +702,7 @@ class ImportService : Service() {
 
     private fun status(text: String) {
         CaptureService.lastStatus = text
+        StatusStore.write(this, text)
         sendBroadcast(Intent(ACTION_STATUS).setPackage(packageName).putExtra(CaptureService.EXTRA_STATUS, text))
     }
 
