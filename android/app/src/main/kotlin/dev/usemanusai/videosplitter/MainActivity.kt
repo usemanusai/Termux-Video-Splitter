@@ -100,10 +100,13 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         val lastCrash = CrashReporter.lastExitSummary(this)
+        // The persisted status covers both processes (capture and import) and
+        // is newer than this process's in-memory capture status.
+        val persisted = StatusStore.read(this)
         status.text = when {
             lastCrash != null -> lastCrash
+            persisted != null -> persisted
             CaptureService.lastStatus != null -> CaptureService.lastStatus
-            StatusStore.read(this) != null -> StatusStore.read(this)!!
             else -> status.text
         }
         refreshSessions()

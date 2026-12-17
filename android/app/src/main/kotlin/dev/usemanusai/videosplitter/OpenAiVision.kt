@@ -180,7 +180,23 @@ data class VisionPrefs(
 
         fun load(context: Context): VisionPrefs {
             val file = context.filesDir.resolve(FILE)
-            if (!file.exists()) return defaults()
+            if (!file.exists()) {
+                // Migrate settings saved by the previous SharedPreferences
+                // build so an upgrade never silently drops an API key.
+                val legacy = context.getSharedPreferences("vision_settings", Context.MODE_PRIVATE)
+                val migrated = VisionPrefs(
+                    enabled = legacy.getBoolean("enabled", false),
+                    baseUrl = legacy.getString("base_url", "").orEmpty().ifBlank { "https://api.openai.com/v1" },
+                    model = legacy.getString("model", "").orEmpty().ifBlank { "gpt-4o-mini" },
+                    apiKey = legacy.getString("api_key", "").orEmpty(),
+                )
+                if (migrated.apiKey.isNotBlank() || migrated.enabled) {
+                    save(context, migrated)
+                    legacy.edit().clear().apply()
+                    return migrated
+                }
+                return defaults()
+            }
             return try {
                 val parsed = org.json.JSONObject(file.readText())
                 VisionPrefs(
