@@ -152,6 +152,44 @@ class AgentReconstructorTest {
     }
 
     @Test
+    fun `a genuine re-send after the screen changed is its own turn`() {
+        val resent = session.copy(
+            frames = session.frames + listOf(
+                frame("f000006", 210_000, "ChatGPT\nThinking...\ncomparing the diffs now"),
+                frame("f000007", 220_000, "ChatGPT\nYou: summarize the diff please"),
+            ),
+        )
+        val result = AgentReconstructor().reconstruct(resent)
+        val turns = ConversationBuilder.build(resent, result.signals)
+        assertEquals(2, turns.size, "turns: ${turns.map { it.promptFrameId }}")
+        assertEquals("f000004", turns[0].promptFrameId)
+        assertEquals("f000007", turns[1].promptFrameId)
+    }
+
+    @Test
+    fun `two prompt readings on one frame collapse into one turn`() {
+        val doubled = session.copy(
+            frames = session.frames.map {
+                if (it.id == "f000004") {
+                    it.copy(
+                        ocrText = "ChatGPT\nYou: summarize the diff please",
+                        vision = VisionAnalysis(
+                            harness = "chatgpt",
+                            visibleText = "You: summarize the diff, including the test output",
+                        ),
+                    )
+                } else {
+                    it
+                }
+            },
+        )
+        val result = AgentReconstructor().reconstruct(doubled)
+        val turns = ConversationBuilder.build(doubled, result.signals)
+        assertEquals(1, turns.size, "turns: ${turns.map { it.prompt }}")
+        assertEquals("summarize the diff, including the test output", turns.first().prompt.takeLast(45))
+    }
+
+    @Test
     fun `the workflow graph renders states and edges as mermaid`() {
         val graph = WorkflowGraph.mermaid(session)
         assertNotNull(graph)

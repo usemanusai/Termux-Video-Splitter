@@ -20,13 +20,34 @@ object ConversationBuilder {
     )
 
     fun build(session: SessionInput, signals: SignalExtractor.Signals): List<Turn> {
-        // The same prompt can be sighted on several consecutive frames (and
-        // by more than one reader), which would split one conversation turn
-        // into many; keep the first sighting of each distinct prompt text.
-        val seen = HashSet<String>()
-        val prompts = signals.prompts
-            .sortedBy { it.tMs }
-            .filter { seen.add(it.text.trim().lowercase()) }
+        // The same prompt can be sighted more than once: by several readers
+        // on one frame, or across consecutive frames while the screen never
+        // settled to anything new. Collapse those. A repeat that comes after
+        // the screen settled to a new state is a genuine new turn and stays.
+        val perFrame = LinkedHashMap<String, SignalExtractor.UserPrompt>()
+        for (prompt in signals.prompts.sortedBy { it.tMs }) {
+            val existing = perFrame[prompt.frameId]
+            if (existing == null || prompt.text.length > existing.text.length) {
+                perFrame[prompt.frameId] = prompt
+            }
+        }
+        val promptFrameIds = perFrame.keys.toSet()
+        val states = session.frames.filter { it.frameClass == "state" }
+        val kept = mutableListOf<SignalExtractor.UserPrompt>()
+        for (prompt in perFrame.values.sortedBy { it.tMs }) {
+            val previous = kept.lastOrNull()
+            val sameText = previous != null &&
+                previous.text.trim().equals(prompt.text.trim(), ignoreCase = true)
+            // "The screen never settled to anything new" ignores the prompt
+            // frames themselves: they are the same prompt being sighted again.
+            val screenUnchanged = previous != null &&
+                states.none {
+                    it.tMs > previous.tMs && it.tMs < prompt.tMs && it.id !in promptFrameIds
+                }
+            if (sameText && screenUnchanged) continue
+            kept += prompt
+        }
+        val prompts = kept
         if (prompts.isEmpty()) return emptyList()
         val turns = mutableListOf<Turn>()
         for ((index, prompt) in prompts.withIndex()) {
