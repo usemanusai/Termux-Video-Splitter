@@ -36,6 +36,14 @@ class SessionWriter(
     private val journal = dir.resolve("timeline.jsonl")
 
     private var startedMs = 0L
+
+    /** Whether begin() ran; imports that never got a frame must not finalize. */
+    var began = false
+        private set
+
+    /** The wall-clock origin begin() recorded. */
+    var beganAt = 0L
+        private set
     private val frameRecords = mutableListOf<FrameRecord>()
     private val visionByFrame = mutableMapOf<String, dev.usemanusai.videosplitter.recon.VisionAnalysis>()
     private val ocrLayoutByFrame = mutableMapOf<String, dev.usemanusai.videosplitter.recon.OcrLayout>()
@@ -57,6 +65,9 @@ class SessionWriter(
 
     fun begin(startedMs: Long, screenWidth: Int, screenHeight: Int) {
         this.startedMs = startedMs
+        this.beganAt = startedMs
+        this.began = true
+        this.screenWidth = screenWidth
         this.screenWidth = screenWidth
         this.screenHeight = screenHeight
         journal.writeText("")
@@ -272,7 +283,7 @@ class SessionWriter(
             "session_id" to sessionId,
             "source" to source,
             "app" to "termux-video-splitter-apk",
-            "app_version" to "1.4.0",
+            "app_version" to "1.4.1",
             "started_ms" to 0,
             "started" to Times.iso(startedMs),
             "ended_ms" to endMs - startedMs,

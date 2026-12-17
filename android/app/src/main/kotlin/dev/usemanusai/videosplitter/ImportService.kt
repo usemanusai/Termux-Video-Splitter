@@ -53,10 +53,10 @@ class ImportService : Service() {
     private var screenW = 0
     private var screenH = 0
     private var startedAt = 0L
+    private var lastFrameMs = 0L
+    private val importRunning = java.util.concurrent.atomic.AtomicBoolean(false)
     @Volatile
     private var cancelled = false
-    @Volatile
-    private var running = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -64,11 +64,11 @@ class ImportService : Service() {
         when (intent?.action) {
             ACTION_IMPORT_VIDEO -> {
                 val uri = intent.getParcelableExtra<Uri>(EXTRA_URI)
-                if (uri != null && !running) startImport("import:video", uri, isVideo = true)
+                if (uri != null) startImport("import:video", uri, isVideo = true)
             }
             ACTION_IMPORT_FOLDER -> {
                 val uri = intent.getParcelableExtra<Uri>(EXTRA_URI)
-                if (uri != null && !running) startImport("import:screens", uri, isVideo = false)
+                if (uri != null) startImport("import:screens", uri, isVideo = false)
             }
             ACTION_STOP -> {
                 cancelled = true
@@ -78,8 +78,12 @@ class ImportService : Service() {
     }
 
     private fun startImport(source: String, uri: Uri, isVideo: Boolean) {
-        running = true
-        cancelled = false
+        // One import at a time, decided atomically: a second tap while an
+        // import runs is reported, never started, and never crashes.
+        if (!importRunning.compareAndSet(false, true)) {
+            status("An import is already running — stop it first or wait for it to finish")
+            return
+        }
         startImportForeground()
         val prefs = VisionPrefs.load(this)
         if (prefs.enabled && prefs.apiKey.isNotBlank()) {
@@ -145,6 +149,7 @@ class ImportService : Service() {
             var inputDone = false
             var outputDone = false
             var nextSampleUs = -1L
+            var maxPtsUs = -1L
             val intervalUs = 1_000_000L // sample candidate frames once per second
             while (!outputDone && !cancelled) {
                 if (!inputDone) {
@@ -172,6 +177,7 @@ class ImportService : Service() {
                         if (due) {
                             nextSampleUs = ptsUs + intervalUs
                             decoder.releaseOutputBuffer(outIdx, true)
+                            maxPtsUs = maxOf(maxPtsUs, ptsUs)
                             val image = awaitImage(reader, 200)
                             if (image != null) {
                                 try {
@@ -187,6 +193,7 @@ class ImportService : Service() {
                     }
                 }
             }
+            if (maxPtsUs >= 0) lastFrameMs = startedAt + maxPtsUs / 1000
             if (cancelled) status("Import cancelled")
         } finally {
             try {
@@ -223,6 +230,13 @@ class ImportService : Service() {
         val entries = mutableListOf<Entry>()
         collectImages(treeUri, DocumentsContract.getTreeDocumentId(treeUri), entries, depth = 0)
         entries.sortWith(compareBy({ it.lastModified }, { it.name }))
+        if (entries.isEmpty()) {
+            status("No screenshots found in that folder")
+            return
+        }
+        // The session's time origin is the oldest screenshot, so file mtimes
+        // become non-negative offsets on the timeline.
+        startedAt = entries.first().lastModified
         status("Importing ${entries.size} screenshots…")
         var began = false
         var lastTMs = 0L
@@ -256,6 +270,7 @@ class ImportService : Service() {
                 // must be strictly increasing for the timeline to make sense.
                 val tMs = maxOf(entry.lastModified, lastTMs + 1)
                 lastTMs = tMs
+                lastFrameMs = tMs
                 processFrame(bitmap, tMs, sessionWriter)
             } finally {
                 bitmap.recycle()
@@ -320,9 +335,7 @@ class ImportService : Service() {
             }
             is FrameChangeDetector.Decision.Noise -> Unit
         }
-        if (sessionWriter.framesDir.listFiles()?.size != null) {
-            status("Importing… ${sessionWriter.countsSummary()}")
-        }
+        status("Importing… ${sessionWriter.countsSummary()}")
     }
 
     private fun detector(): FrameChangeDetector {
@@ -389,8 +402,14 @@ class ImportService : Service() {
     }
 
     private fun finalizeImport(sessionWriter: SessionWriter) {
-        val endMs = System.currentTimeMillis()
         try {
+            if (!sessionWriter.began) {
+                // Nothing was ever decoded: no bundle, no epoch-stamped manifest.
+                sessionWriter.dir.deleteRecursively()
+                status("Import failed before any frame was processed; nothing written")
+                return
+            }
+            val endMs = maxOf(lastFrameMs, sessionWriter.beganAt + 1000)
             sessionWriter.finish(endMs, if (cancelled) "import cancelled" else "import finished") {
                 val deadline = System.currentTimeMillis() + 120_000
                 while ((ocrPending.get() > 0 || visionPending.get() > 0) && System.currentTimeMillis() < deadline) {
@@ -416,7 +435,7 @@ class ImportService : Service() {
         } finally {
             visionExecutor?.shutdownNow()
             writer = null
-            running = false
+            importRunning.set(false)
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             sendBroadcast(Intent(ACTION_BUNDLE_WRITTEN).setPackage(packageName))
             stopSelf()
