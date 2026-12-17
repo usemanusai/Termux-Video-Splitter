@@ -60,6 +60,8 @@ class MainActivity : AppCompatActivity() {
         status = findViewById(R.id.status)
         sessionsList = findViewById(R.id.sessions)
 
+        CrashReporter.install(this)
+
         findViewById<Button>(R.id.start).setOnClickListener { startCapture() }
         findViewById<Button>(R.id.stop).setOnClickListener {
             startService(Intent(this, CaptureService::class.java).setAction(CaptureService.ACTION_STOP))
@@ -97,7 +99,12 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        status.text = CaptureService.lastStatus ?: status.text
+        val lastCrash = CrashReporter.lastExitSummary(this)
+        status.text = when {
+            lastCrash != null -> lastCrash
+            CaptureService.lastStatus != null -> CaptureService.lastStatus
+            else -> status.text
+        }
         refreshSessions()
     }
 
