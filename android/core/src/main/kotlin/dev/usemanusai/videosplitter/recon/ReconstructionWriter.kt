@@ -37,7 +37,7 @@ object ReconstructionWriter {
             val map = linkedMapOf<String, Any?>(
                 "type" to type,
                 "t_ms" to tMs,
-                "time" to Times.iso(session.startedMs + tMs),
+                "time" to Times.iso(session.wallClockStartMs + tMs),
             )
             if (frameId != null) map["frame"] = frameId
             map.putAll(fields)

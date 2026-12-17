@@ -61,8 +61,9 @@ class FrameChangeDetector(
     private var stillSinceTMs = 0L
     private var changing = false
     private var lastSampleTMs = 0L
-    private var departedFrom: String? = null
-    private var departedAtMs = 0L
+
+    /** When each stored anchor was actually left by a change. */
+    private val departures = HashMap<String, Long>()
 
     /** Frame ids stored so far, oldest first. */
     val stored: List<StoredFrame> get() = anchors.toList()
@@ -120,10 +121,11 @@ class FrameChangeDetector(
         if (!changing) {
             changing = true
             excursionStartTMs = tMs
-            stillSinceTMs = 0L
-            departedFrom = anchors.lastOrNull()?.frameId
-            departedAtMs = tMs
+            anchors.lastOrNull()?.let { departures[it.frameId] = tMs }
         }
+        // Stillness is measured from the last real change, so a resumed
+        // change restarts the settling interval.
+        stillSinceTMs = 0L
         lastChangeTMs = tMs
         if (tMs - excursionStartTMs >= config.burstIntervalMs && tMs - lastSampleTMs >= config.burstIntervalMs) {
             lastSampleTMs = tMs
@@ -144,6 +146,7 @@ class FrameChangeDetector(
         if (excursion.isEmpty()) return emptyList()
         return if (tMs - departureMs(returnedToFrameId) <= config.transientMaxMs) {
             anchors.removeAll(excursion)
+            for (frame in excursion) departures.remove(frame.frameId)
             excursion.map { it.frameId }
         } else {
             emptyList()
@@ -152,18 +155,22 @@ class FrameChangeDetector(
 
     /** When the screen actually left [frameId], as far as this detector knows. */
     private fun departureMs(frameId: String): Long =
-        if (departedFrom == frameId) departedAtMs else {
-            // No departure was observed for this frame in the current
-            // excursion window; the stored timestamp is the honest fallback.
-            anchors.firstOrNull { it.frameId == frameId }?.tMs ?: 0L
-        }
+        departures[frameId]
+            // No departure was observed for this frame in the current window;
+            // the stored timestamp is the honest fallback.
+            ?: anchors.firstOrNull { it.frameId == frameId }?.tMs
+            ?: 0L
 
     private fun store(tMs: Long, frameClass: String, stillMs: Long = 0): Decision {
         val signature = lastSeen ?: return Decision.Noise(tMs)
         val frameId = "f%06d".format(nextId++)
         val frame = StoredFrame(frameId, tMs, frameClass, signature)
         anchors.addLast(frame)
-        while (anchors.size > config.anchorWindow) anchors.removeFirst()
+        while (anchors.size > config.anchorWindow) {
+            val evicted = anchors.removeFirst()
+            departures.remove(evicted.frameId)
+        }
+        departures.keys.retainAll(anchors.map { it.frameId }.toSet())
         return if (frameClass == "state") Decision.State(tMs, stillMs) else Decision.Sample(tMs)
     }
 

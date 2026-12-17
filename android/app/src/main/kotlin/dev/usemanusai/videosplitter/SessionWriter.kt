@@ -153,8 +153,11 @@ class SessionWriter(
         rebuildJournal()
 
         // Dwell is measured from each state's own appearance to the next kept
-        // frame; the last state runs to the end of the session.
-        val keptFrames = frameRecords.sortedBy { it.tMs }
+        // frame; the last state runs to the end of the session. OCR text is
+        // attached here from the files the recognizer wrote.
+        val keptFrames = frameRecords.sortedBy { it.tMs }.map { record ->
+            record.copy(ocrText = ocrFile(record.id).takeIf { file -> file.exists() }?.readText())
+        }
         val withDwell = keptFrames.mapIndexed { index, record ->
             if (record.frameClass != "state") {
                 record
@@ -165,7 +168,8 @@ class SessionWriter(
         }
         val input = SessionInput(
             sessionId = sessionId,
-            startedMs = startedMs,
+            startedMs = 0,
+            wallClockStartMs = startedMs,
             endedMs = endMs - startedMs,
             endReason = endReason,
             frames = withDwell,

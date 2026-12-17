@@ -134,6 +134,44 @@ class FrameChangeDetectorTest {
     }
 
     @Test
+    fun `the settling interval restarts after every resumed change`() {
+        val detector = FrameChangeDetector()
+        detector.onFrame(0, signature(1))
+        val b = signature(2)
+        val c = signature(3)
+        assertTrue(detector.onFrame(1000, b) is FrameChangeDetector.Decision.Noise)
+        assertTrue(detector.onFrame(1100, b) is FrameChangeDetector.Decision.Noise) // still 100 ms
+        // A resumed change restarts the stillness clock.
+        assertTrue(detector.onFrame(1200, c) is FrameChangeDetector.Decision.Noise)
+        assertTrue(detector.onFrame(1450, c) is FrameChangeDetector.Decision.Noise) // still 0 ms
+        assertTrue(detector.onFrame(1500, c) is FrameChangeDetector.Decision.Noise) // still 50 ms, not 400
+        val decision = detector.onFrame(1850, c)
+        assertTrue(decision is FrameChangeDetector.Decision.State, "got $decision")
+    }
+
+    @Test
+    fun `return away time uses the real departure of the returned-to anchor`() {
+        val detector = FrameChangeDetector(DetectionConfig(anchorWindow = 12))
+        val a = signature(1)
+        val b = signature(2)
+        val c = signature(3)
+        detector.onFrame(0, a)
+        // B excursion: departs A at 60 s, settles as f000002.
+        detector.onFrame(60_000, b)
+        detector.onFrame(60_400, b)
+        assertTrue(detector.onFrame(60_800, b) is FrameChangeDetector.Decision.State)
+        // C excursion: departs B at 61 s, settles as f000003.
+        detector.onFrame(61_000, c)
+        detector.onFrame(61_400, c)
+        assertTrue(detector.onFrame(61_800, c) is FrameChangeDetector.Decision.State)
+        val back = detector.onFrame(62_000, a)
+        val decision = back as FrameChangeDetector.Decision.Return
+        // Away from A since 60 s, not since A was stored at t=0.
+        assertEquals(2_000L, decision.awayMs)
+        assertEquals(listOf("f000002", "f000003"), detector.retractTransient("f000001", 62_000))
+    }
+
+    @Test
     fun `a long excursion is kept even when the screen returns`() {
         val detector = FrameChangeDetector()
         val first = signature(1)

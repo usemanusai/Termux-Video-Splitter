@@ -26,7 +26,10 @@ data class TouchRecord(
 /** The inputs the reconstructor works from: everything in the bundle, nothing else. */
 data class SessionInput(
     val sessionId: String,
-    val startedMs: Long,
+    /** Session-relative origin; all record times are offsets from it. */
+    val startedMs: Long = 0,
+    /** Wall-clock epoch of the session start, for absolute time fields. */
+    val wallClockStartMs: Long = 0,
     val endedMs: Long,
     val endReason: String,
     val frames: List<FrameRecord>,
