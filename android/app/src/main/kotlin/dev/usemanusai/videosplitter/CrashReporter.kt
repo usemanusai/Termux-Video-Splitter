@@ -38,11 +38,7 @@ object CrashReporter {
             val am = activity.getSystemService(ActivityManager::class.java) ?: return null
             val exits = runCatching { am.getHistoricalProcessExitReasons(activity.packageName, 0, 5) }
                 .getOrDefault(emptyList())
-            val abnormal = exits.firstOrNull {
-                it.reason != ApplicationExitInfo.REASON_OTHER &&
-                    it.reason != ApplicationExitInfo.REASON_USER_REQUESTED &&
-                    it.reason != ApplicationExitInfo.REASON_USER_STOPPED
-            } ?: return null
+            val abnormal = exits.firstOrNull { !isBenign(it) } ?: return null
             val name = when (abnormal.reason) {
                 ApplicationExitInfo.REASON_ANR -> "app not responding (ANR)"
                 ApplicationExitInfo.REASON_CRASH -> "uncaught Java crash"

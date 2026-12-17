@@ -285,3 +285,22 @@ object VisionCodec {
         null
     }
 }
+
+/** Cross-process flag: is an import worker running right now? */
+object ImportTracker {
+    private const val FILE = "import-running.txt"
+
+    fun setRunning(context: android.content.Context, running: Boolean) {
+        try {
+            context.filesDir.resolve(FILE).writeText(if (running) "1" else "0")
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun isRunning(context: android.content.Context): Boolean =
+        try {
+            context.filesDir.resolve(FILE).takeIf { it.exists() }?.readText()?.trim() == "1"
+        } catch (_: Throwable) {
+            false
+        }
+}

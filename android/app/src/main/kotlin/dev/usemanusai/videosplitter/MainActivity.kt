@@ -151,9 +151,12 @@ class MainActivity : AppCompatActivity() {
     private fun refreshSessions() {
         val items = sessions().map { dir ->
             val frames = dir.resolve("frames").listFiles()?.size ?: 0
+            val finalizing = dir.resolve("TIMELINE.md").exists() || dir.resolve("manifest.json").exists() ||
+                ImportTracker.isRunning(this)
             val state = when {
                 dir.resolve("RECONSTRUCTION.md").exists() -> " ✓ reconstructed"
-                frames > 0 -> " — translating… (OCR/vision still running)"
+                frames > 0 && finalizing -> " — translating… (OCR/vision still running)"
+                frames > 0 -> " — frames kept, reconstruction missing (interrupted)"
                 dir.resolve("IMPORT-LOG.txt").exists() -> " ✗ no frames — see IMPORT-LOG.txt"
                 else -> ""
             }

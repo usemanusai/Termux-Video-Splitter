@@ -93,6 +93,7 @@ class ImportService : Service() {
             status("An import is already running — stop it first or wait for it to finish")
             return
         }
+        ImportTracker.setRunning(this, true)
         cancelled = false
         importLog.setLength(0)
         importLog.append("start source=$source\n")
@@ -654,6 +655,7 @@ class ImportService : Service() {
             visionExecutor?.shutdownNow()
             writer = null
             importRunning.set(false)
+            ImportTracker.setRunning(this, false)
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             sendBroadcast(Intent(ACTION_BUNDLE_WRITTEN).setPackage(packageName))
             stopSelf()
