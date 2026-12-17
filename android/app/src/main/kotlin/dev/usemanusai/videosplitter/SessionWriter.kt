@@ -283,7 +283,7 @@ class SessionWriter(
             "session_id" to sessionId,
             "source" to source,
             "app" to "termux-video-splitter-apk",
-            "app_version" to "1.6.4",
+            "app_version" to "1.7.0",
             "started_ms" to 0,
             "started" to Times.iso(startedMs),
             "ended_ms" to endMs - startedMs,

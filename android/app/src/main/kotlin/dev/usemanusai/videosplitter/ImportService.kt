@@ -332,8 +332,19 @@ class ImportService : Service() {
      */
     private fun importVideoSafe(uri: Uri, sessionWriter: SessionWriter) {
         val retriever = android.media.MediaMetadataRetriever()
+        // Hold the descriptor open for the retriever's whole lifetime: a
+        // provider that closes it mid-decode is one of the ways the native
+        // media stack aborts, and an explicit descriptor removes that risk.
+        var descriptor: android.content.res.AssetFileDescriptor? = null
         try {
-            retriever.setDataSource(applicationContext, uri)
+            descriptor = contentResolver.openAssetFileDescriptor(uri, "r")
+            if (descriptor != null) {
+                retriever.setDataSource(descriptor.fileDescriptor, descriptor.startOffset, descriptor.length)
+                importLog.append("source: explicit descriptor length=${descriptor.length}\n")
+            } else {
+                retriever.setDataSource(applicationContext, uri)
+                importLog.append("source: provider stream\n")
+            }
             val durationMs = retriever.extractMetadata(
                 android.media.MediaMetadataRetriever.METADATA_KEY_DURATION,
             )?.toLongOrNull() ?: 0L
@@ -408,8 +419,13 @@ class ImportService : Service() {
             )
             status("Safe sampling finished: examined $examined frames, ${sessionWriter.countsSummary()}")
         } finally {
+            flushLog(sessionWriter.dir)
             try {
                 retriever.release()
+            } catch (_: Throwable) {
+            }
+            try {
+                descriptor?.close()
             } catch (_: Throwable) {
             }
         }

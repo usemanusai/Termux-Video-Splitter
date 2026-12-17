@@ -14,8 +14,8 @@ android {
         applicationId = "dev.usemanusai.videosplitter"
         minSdk = 26
         targetSdk = 34
-        versionCode = 17
-        versionName = "1.6.4"
+        versionCode = 18
+        versionName = "1.7.0"
     }
 
     buildTypes {

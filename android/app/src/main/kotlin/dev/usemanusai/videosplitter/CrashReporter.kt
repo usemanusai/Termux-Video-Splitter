@@ -38,20 +38,24 @@ object CrashReporter {
             val am = activity.getSystemService(ActivityManager::class.java) ?: return null
             val exits = runCatching { am.getHistoricalProcessExitReasons(activity.packageName, 0, 5) }
                 .getOrDefault(emptyList())
-            val abnormal = exits.firstOrNull { !isBenign(it) } ?: return null
-            val name = when (abnormal.reason) {
-                ApplicationExitInfo.REASON_ANR -> "app not responding (ANR)"
-                ApplicationExitInfo.REASON_CRASH -> "uncaught Java crash"
-                ApplicationExitInfo.REASON_CRASH_NATIVE -> "NATIVE crash"
-                ApplicationExitInfo.REASON_LOW_MEMORY -> "low-memory kill"
-                ApplicationExitInfo.REASON_SIGNALED -> "killed by signal"
-                ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "killed for excessive resource usage"
-                ApplicationExitInfo.REASON_INITIALIZATION_FAILURE -> "initialization failure"
-                ApplicationExitInfo.REASON_FREEZER -> "frozen by the system"
-                else -> "abnormal exit (reason ${abnormal.reason})"
+            // Distinguish the UI process from the isolated import worker: a
+            // worker crash after the bundle is written must not look like the
+            // app crashing.
+            val abnormalAll = exits.filter { !isBenign(it) }
+            val abnormal = abnormalAll.firstOrNull { it.processName == activity.packageName }
+            if (abnormal == null) {
+                val worker = abnormalAll.firstOrNull { it.processName?.endsWith(":import") == true }
+                if (worker == null) return null
+                if (alreadyShown(activity, worker.timestamp)) return null
+                rememberShown(activity, worker.timestamp)
+                val label = describe(worker.reason)
+                return "Import worker stopped ($label) — the app itself was unaffected; sessions already written are intact"
             }
+            if (alreadyShown(activity, abnormal.timestamp)) return null
+            rememberShown(activity, abnormal.timestamp)
+            val name = describe(abnormal.reason)
             val detail = abnormal.description?.take(160).orEmpty()
-            return "Last app exit: $name${if (detail.isBlank()) "" else " — $detail"}"
+            return "Last app crash: $name${if (detail.isBlank()) "" else " — $detail"}"
         }
         return null
     }
@@ -69,6 +73,34 @@ object CrashReporter {
         ApplicationExitInfo.REASON_PACKAGE_UPDATED,
         -> true
         else -> false
+    }
+
+    private fun describe(reason: Int): String = when (reason) {
+        ApplicationExitInfo.REASON_ANR -> "app not responding (ANR)"
+        ApplicationExitInfo.REASON_CRASH -> "uncaught Java crash"
+        ApplicationExitInfo.REASON_CRASH_NATIVE -> "native crash"
+        ApplicationExitInfo.REASON_LOW_MEMORY -> "low-memory kill"
+        ApplicationExitInfo.REASON_SIGNALED -> "killed by signal"
+        ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "killed for excessive resource usage"
+        ApplicationExitInfo.REASON_INITIALIZATION_FAILURE -> "initialization failure"
+        ApplicationExitInfo.REASON_FREEZER -> "frozen by the system"
+        else -> "abnormal exit (reason $reason)"
+    }
+
+    // A crash is reported once, then the banner clears: a permanent alarm
+    // trains the user to ignore it.
+    private fun alreadyShown(context: android.content.Context, timestamp: Long): Boolean =
+        try {
+            context.filesDir.resolve("exit-shown.txt").takeIf { it.exists() }?.readText()?.trim() == timestamp.toString()
+        } catch (_: Throwable) {
+            false
+        }
+
+    private fun rememberShown(context: android.content.Context, timestamp: Long) {
+        try {
+            context.filesDir.resolve("exit-shown.txt").writeText(timestamp.toString())
+        } catch (_: Throwable) {
+        }
     }
 
     private class RecordingHandler(
