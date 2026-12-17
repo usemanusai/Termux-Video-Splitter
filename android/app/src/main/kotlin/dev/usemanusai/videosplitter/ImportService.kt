@@ -140,11 +140,16 @@ class ImportService : Service() {
             val mime = format.getString(MediaFormat.KEY_MIME)!!
             val width = format.getInteger(MediaFormat.KEY_WIDTH)
             val height = format.getInteger(MediaFormat.KEY_HEIGHT)
-            screenW = width
-            screenH = height
-            sessionWriter.begin(startedAt, width, height)
+            // Frames are stored at a working resolution of at most 1080 px
+            // wide: OCR and vision read them just as well, and memory use
+            // stays constant no matter how large or long the video is.
+            val workW = minOf(width, 1080)
+            val workH = height * workW / width
+            screenW = workW
+            screenH = workH
+            sessionWriter.begin(startedAt, workW, workH)
 
-            reader = ImageReader.newInstance(width, height, android.graphics.PixelFormat.RGBA_8888, 3)
+            reader = ImageReader.newInstance(width, height, android.graphics.PixelFormat.RGBA_8888, 2)
             val decoder = MediaCodec.createDecoderByType(mime)
             codec = decoder
             decoder.configure(format, reader.surface, null, 0)
@@ -186,10 +191,21 @@ class ImportService : Service() {
                             maxPtsUs = maxOf(maxPtsUs, ptsUs)
                             val image = awaitImage(reader, 200)
                             if (image != null) {
+                                val full = ImageFrames.toBitmap(image, packed)
+                                image.close()
+                                // Downscale immediately and recycle the
+                                // full-resolution frame: this is what keeps
+                                // imports of any size and length alive.
+                                val bitmap = if (full.width > workW) {
+                                    Bitmap.createScaledBitmap(full, workW, workH, true)
+                                } else {
+                                    full
+                                }
+                                if (bitmap !== full) full.recycle()
                                 try {
-                                    processFrame(ImageFrames.toBitmap(image, packed), startedAt + ptsUs / 1000, sessionWriter)
+                                    processFrame(bitmap, startedAt + ptsUs / 1000, sessionWriter)
                                 } finally {
-                                    image.close()
+                                    bitmap.recycle()
                                 }
                             }
                         } else {
