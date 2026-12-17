@@ -151,8 +151,14 @@ class MainActivity : AppCompatActivity() {
     private fun refreshSessions() {
         val items = sessions().map { dir ->
             val frames = dir.resolve("frames").listFiles()?.size ?: 0
-            val reconstruction = if (dir.resolve("RECONSTRUCTION.md").exists()) " ✓ reconstructed" else ""
-            "${dir.name} — $frames frames$reconstruction"
+            val state = when {
+                dir.resolve("RECONSTRUCTION.md").exists() -> " ✓ reconstructed"
+                frames > 0 -> " — translating… (OCR/vision still running)"
+                dir.resolve("IMPORT-LOG.txt").exists() -> " ✗ no frames — see IMPORT-LOG.txt"
+                else -> ""
+            }
+            val importNote = if (frames == 0 && dir.resolve("IMPORT-LOG.txt").exists()) "" else " — $frames frames"
+            "${dir.name}$importNote$state"
         }
         sessionsList.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, items)
     }

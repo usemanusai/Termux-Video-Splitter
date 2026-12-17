@@ -51,12 +51,28 @@ object CrashReporter {
                 ApplicationExitInfo.REASON_SIGNALED -> "killed by signal"
                 ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "killed for excessive resource usage"
                 ApplicationExitInfo.REASON_INITIALIZATION_FAILURE -> "initialization failure"
+                ApplicationExitInfo.REASON_FREEZER -> "frozen by the system"
                 else -> "abnormal exit (reason ${abnormal.reason})"
             }
             val detail = abnormal.description?.take(160).orEmpty()
             return "Last app exit: $name${if (detail.isBlank()) "" else " — $detail"}"
         }
         return null
+    }
+
+    /**
+     * Exits that are not crashes: the user stopped the app, or the package was
+     * replaced/uninstalled under it (which is exactly what installing an
+     * update does). Reporting those as crashes is noise.
+     */
+    private fun isBenign(info: ApplicationExitInfo): Boolean = when (info.reason) {
+        ApplicationExitInfo.REASON_USER_REQUESTED,
+        ApplicationExitInfo.REASON_USER_STOPPED,
+        ApplicationExitInfo.REASON_EXIT_SELF,
+        ApplicationExitInfo.REASON_PACKAGE_STATE_CHANGE,
+        ApplicationExitInfo.REASON_PACKAGE_UPDATED,
+        -> true
+        else -> false
     }
 
     private class RecordingHandler(
