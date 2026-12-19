@@ -46,12 +46,68 @@ apksigner sign --ks your.keystore --out ScreenTimeline.apk aligned.apk
 
 ## Module layout
 
-- `core/` — pure Kotlin, no Android dependencies: `FrameChangeDetector` and the
+- `core/` — pure Kotlin, no Android dependencies: `FrameChangeDetector`, the
   reconstruction engine (`AgentReconstructor`, `SignalExtractor`,
-  `HarnessRegistry`, `ReconstructionWriter`), covered by JVM unit tests.
+  `HarnessRegistry`, `ReconstructionWriter`), and the frames pipeline
+  (`figma/`: scene-cut detection, frame planning, strip geometry, manifest and
+  backend protocol), covered by JVM unit tests.
 - `app/` — the Android application: `CaptureService` (MediaProjection capture,
-  OCR, bundle writing), `MainActivity` (start/stop, session list, zip and
-  share a bundle).
+  OCR, bundle writing), `FramesService` (analysis and filmstrip export),
+  `MainActivity` (the two tabs, session list, zip and share).
+
+## Video → frames tab
+
+The second tab turns a video into a horizontal filmstrip sized to the video's
+native aspect ratio — the artefact [video-to-figma](https://github.com/MarkKnd/video-to-figma)
+builds inside Figma, produced on the phone instead:
+
+1. **Source** — pick a video file, or paste a link.
+2. **Analyze** — samples the video on-device and reports resolution, duration
+   and how many scene cuts it found, then suggests a frame plan.
+3. **Settings** — scene cuts or every-N-seconds, a frame budget, and a quality
+   long edge (720/1080/1440/1920/2160, or auto).
+4. **Destination page** — a folder under `figma-frames/<page>/`; a new export
+   never overwrites an earlier one.
+5. **Guard** — a plan that would produce no frames is refused before any work
+   starts, with the reason.
+6. **Horizontal stack** — frames are exported at the video's aspect ratio,
+   scaled to the chosen long edge and never upscaled past the source.
+7. **Duplicate check** — the page is scanned for earlier exports whose source
+   fingerprint matches, and the count is reported before and after exporting.
+
+Scene detection is the on-device stand-in for the backend's PySceneDetect pass:
+frames are sampled roughly 180 times across the video, downscaled to luminance
+signatures, and a cut is recorded where consecutive frames differ enough to be a
+new scene rather than motion (`CutConfig.threshold`, default 0.18).
+
+### Links that need a backend
+
+An MP4/WebM/MOV URL downloads and processes on the phone. YouTube, X and Vimeo
+links cannot: resolving them needs yt-dlp. Point the tab's **Backend** field at a
+running video-to-figma backend (`./backend/run.sh`, port 8765) and the tab uses
+its `/analyze` and `/extract` endpoints instead, downloading the frames the
+backend produces. The backend address is stored in the app's own preferences and
+recorded in the export's `manifest.json`.
+
+The backend serves plain HTTP on a local address, so the app ships a network
+security config that permits cleartext (`res/xml/network_security_config.xml`).
+Capture, OCR, reconstruction and frame extraction all run on-device; the only
+traffic is what you point the app at — the backend, a direct media link, or the
+optional vision endpoint. Because cleartext is allowed, the vision client
+refuses a plaintext base URL unless it points at the local machine, so an API
+key never leaves over HTTP. Direct-media links keep working on their own path:
+a configured backend never captures an ordinary MP4/WebM URL.
+
+### What an export contains
+
+```text
+figma-frames/<page>/<job id>/
+├── frames/frame-0001.jpg …
+├── manifest.json    # source fingerprint, video geometry, plan, strip geometry, frames
+└── FILMSTRIP.md     # the same, readable, plus any earlier exports of this video
+```
+
+`Share filmstrip (.zip)` packages the folder for transfer.
 
 ## Not in this version
 

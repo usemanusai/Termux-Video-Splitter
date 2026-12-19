@@ -8,27 +8,46 @@ import android.content.IntentFilter
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.View
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.ListView
 import android.widget.TextView
-import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
+import com.google.android.material.tabs.TabLayout
 import java.io.File
 
+/**
+ * Two tabs: the screen-timeline recorder (start/stop, imports, sessions) and
+ * the video-to-frames tab that turns a video into a horizontal filmstrip.
+ */
 class MainActivity : AppCompatActivity() {
 
     private lateinit var status: TextView
     private lateinit var sessionsList: ListView
+    private lateinit var timelineView: View
+    private lateinit var framesView: View
+    private lateinit var framesPanel: FramesPanel
 
     private val stateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            status.text = intent.getStringExtra(CaptureService.EXTRA_STATUS) ?: status.text
-            if (intent.action == CaptureService.ACTION_BUNDLE_WRITTEN ||
-                intent.action == ImportService.ACTION_BUNDLE_WRITTEN
-            ) {
-                refreshSessions()
+            when (intent.action) {
+                CaptureService.ACTION_STATUS, ImportService.ACTION_STATUS -> {
+                    intent.getStringExtra(CaptureService.EXTRA_STATUS)?.let { status.text = it }
+                }
+                CaptureService.ACTION_BUNDLE_WRITTEN, ImportService.ACTION_BUNDLE_WRITTEN -> {
+                    intent.getStringExtra(CaptureService.EXTRA_STATUS)?.let { status.text = it }
+                    refreshSessions()
+                }
+                FramesService.ACTION_STATUS -> framesPanel.onStatus(
+                    intent.getStringExtra(FramesService.EXTRA_STATUS).orEmpty(),
+                )
+                FramesService.ACTION_ANALYZED -> framesPanel.onAnalyzed(intent)
+                FramesService.ACTION_EXPORTED -> framesPanel.onExported(intent)
+                FramesService.ACTION_FAILED -> framesPanel.onFailed(intent)
+                FramesService.ACTION_CANCELLED -> framesPanel.onCancelled()
             }
         }
     }
@@ -40,6 +59,10 @@ class MainActivity : AppCompatActivity() {
     private val importFolderPicker = registerForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.OpenDocumentTree(),
     ) { uri: Uri? -> uri?.let { launchImport(ImportService.ACTION_IMPORT_FOLDER, it, persist = true) } }
+
+    private val framesVideoPicker = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? -> uri?.let { framesPanel.onVideoPicked(it) } }
 
     private fun launchImport(action: String, uri: Uri, persist: Boolean) {
         if (persist) {
@@ -57,29 +80,53 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
-        status = findViewById(R.id.status)
-        sessionsList = findViewById(R.id.sessions)
 
         CrashReporter.install(this)
 
-        findViewById<Button>(R.id.start).setOnClickListener { startCapture() }
-        findViewById<Button>(R.id.stop).setOnClickListener {
+        val tabs = findViewById<TabLayout>(R.id.tabs)
+        val container = findViewById<FrameLayout>(R.id.tab_content)
+        timelineView = layoutInflater.inflate(R.layout.tab_timeline, container, false)
+        framesView = layoutInflater.inflate(R.layout.tab_frames, container, false)
+        container.addView(timelineView)
+        container.addView(framesView)
+        framesView.visibility = View.GONE
+
+        status = timelineView.findViewById(R.id.status)
+        sessionsList = timelineView.findViewById(R.id.sessions)
+
+        tabs.addTab(tabs.newTab().setText(R.string.tab_timeline))
+        tabs.addTab(tabs.newTab().setText(R.string.tab_frames))
+        tabs.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
+            override fun onTabSelected(tab: TabLayout.Tab) = showTab(tab.position)
+
+            override fun onTabUnselected(tab: TabLayout.Tab) = Unit
+
+            override fun onTabReselected(tab: TabLayout.Tab) = Unit
+        })
+
+        framesPanel = FramesPanel(this, framesView).also { panel ->
+            panel.pickVideo = { framesVideoPicker.launch(arrayOf("video/*")) }
+            panel.bind()
+        }
+
+        timelineView.findViewById<Button>(R.id.start).setOnClickListener { startCapture() }
+        timelineView.findViewById<Button>(R.id.stop).setOnClickListener {
             startService(Intent(this, CaptureService::class.java).setAction(CaptureService.ACTION_STOP))
         }
 
-        findViewById<Button>(R.id.import_video).setOnClickListener {
+        timelineView.findViewById<Button>(R.id.import_video).setOnClickListener {
             importVideoPicker.launch(arrayOf("video/*"))
         }
 
-        findViewById<Button>(R.id.import_folder).setOnClickListener {
+        timelineView.findViewById<Button>(R.id.import_folder).setOnClickListener {
             importFolderPicker.launch(null)
         }
 
-        findViewById<Button>(R.id.vision_settings).setOnClickListener {
+        timelineView.findViewById<Button>(R.id.vision_settings).setOnClickListener {
             startActivity(Intent(this, VisionSettingsActivity::class.java))
         }
 
-        findViewById<Button>(R.id.touch_log_settings).setOnClickListener {
+        timelineView.findViewById<Button>(R.id.touch_log_settings).setOnClickListener {
             startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }
 
@@ -94,7 +141,17 @@ class MainActivity : AppCompatActivity() {
             addAction(CaptureService.ACTION_BUNDLE_WRITTEN)
             addAction(ImportService.ACTION_STATUS)
             addAction(ImportService.ACTION_BUNDLE_WRITTEN)
+            addAction(FramesService.ACTION_STATUS)
+            addAction(FramesService.ACTION_ANALYZED)
+            addAction(FramesService.ACTION_EXPORTED)
+            addAction(FramesService.ACTION_FAILED)
+            addAction(FramesService.ACTION_CANCELLED)
         }, if (Build.VERSION.SDK_INT >= 33) Context.RECEIVER_NOT_EXPORTED else 0)
+    }
+
+    private fun showTab(position: Int) {
+        timelineView.visibility = if (position == 0) View.VISIBLE else View.GONE
+        framesView.visibility = if (position == 1) View.VISIBLE else View.GONE
     }
 
     override fun onResume() {
