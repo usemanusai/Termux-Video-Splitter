@@ -19,6 +19,8 @@ class EndpointPolicyTest {
         assertFalse(EndpointPolicy.isPlaintextRemote("http://10.0.2.2:8080/v1"))
         assertFalse(EndpointPolicy.isPlaintextRemote("http://[::1]:8080/v1"))
         assertFalse(EndpointPolicy.isPlaintextRemote("  HTTP://LOCALHOST:1234  "))
+        assertFalse(EndpointPolicy.isPlaintextRemote("http:localhost:8080/v1"))
+        assertFalse(EndpointPolicy.isPlaintextRemote("http:/localhost:8080/v1"))
     }
 
     @Test
@@ -29,11 +31,18 @@ class EndpointPolicyTest {
     }
 
     @Test
+    fun `a missing or single slash still counts as the same scheme`() {
+        assertTrue(EndpointPolicy.isPlaintextRemote("http:api.example.com/v1"))
+        assertTrue(EndpointPolicy.isPlaintextRemote("http:/api.example.com/v1"))
+    }
+
+    @Test
     fun `userinfo cannot name a local host while pointing elsewhere`() {
         assertTrue(EndpointPolicy.isPlaintextRemote("http://localhost:x@evil.example/v1"))
         assertTrue(EndpointPolicy.isPlaintextRemote("http://localhost@evil.example:80/v1"))
         assertTrue(EndpointPolicy.isPlaintextRemote("http://evil.example?@localhost/v1"))
         assertTrue(EndpointPolicy.isPlaintextRemote("http://evil.example#@localhost/v1"))
+        assertTrue(EndpointPolicy.isPlaintextRemote("http://evil.example\\@localhost/v1"))
     }
 
     @Test
