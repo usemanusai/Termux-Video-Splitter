@@ -171,7 +171,12 @@ Transcribe only what is actually visible. If something is collapsed or cut off, 
     }
 }
 
-/** Reads and stores the vision settings. The key is never logged. */
+/**
+ * Reads and stores the vision settings in a file inside the app's private
+ * storage. A file is used rather than SharedPreferences because the import
+ * worker runs in its own process, where prefs are cached per process and
+ * would otherwise be stale. The key is never logged or written to a bundle.
+ */
 data class VisionPrefs(
     val enabled: Boolean,
     val baseUrl: String,
@@ -179,26 +184,76 @@ data class VisionPrefs(
     val apiKey: String,
 ) {
     companion object {
-        private const val FILE = "vision_settings"
+        private const val FILE = "vision-settings.json"
+
         fun load(context: Context): VisionPrefs {
-            val prefs = context.getSharedPreferences(FILE, Context.MODE_PRIVATE)
-            return VisionPrefs(
-                enabled = prefs.getBoolean("enabled", false),
-                baseUrl = prefs.getString("base_url", "https://api.openai.com/v1").orEmpty(),
-                model = prefs.getString("model", "gpt-4o-mini").orEmpty().ifBlank { "gpt-4o-mini" },
-                apiKey = prefs.getString("api_key", "").orEmpty(),
-            )
+            val file = context.filesDir.resolve(FILE)
+            if (!file.exists()) {
+                // Migrate settings saved by the previous SharedPreferences
+                // build so an upgrade never silently drops an API key.
+                val legacy = context.getSharedPreferences("vision_settings", Context.MODE_PRIVATE)
+                val migrated = VisionPrefs(
+                    enabled = legacy.getBoolean("enabled", false),
+                    baseUrl = legacy.getString("base_url", "").orEmpty().ifBlank { "https://api.openai.com/v1" },
+                    model = legacy.getString("model", "").orEmpty().ifBlank { "gpt-4o-mini" },
+                    apiKey = legacy.getString("api_key", "").orEmpty(),
+                )
+                if (migrated.apiKey.isNotBlank() || migrated.enabled) {
+                    save(context, migrated)
+                    legacy.edit().clear().apply()
+                    return migrated
+                }
+                return defaults()
+            }
+            return try {
+                val parsed = org.json.JSONObject(file.readText())
+                VisionPrefs(
+                    enabled = parsed.optBoolean("enabled", false),
+                    baseUrl = parsed.optString("base_url", "https://api.openai.com/v1")
+                        .ifBlank { "https://api.openai.com/v1" },
+                    model = parsed.optString("model", "gpt-4o-mini").ifBlank { "gpt-4o-mini" },
+                    apiKey = parsed.optString("api_key", ""),
+                )
+            } catch (_: Throwable) {
+                defaults()
+            }
         }
 
         fun save(context: Context, prefs: VisionPrefs) {
-            context.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit()
-                .putBoolean("enabled", prefs.enabled)
-                .putString("base_url", prefs.baseUrl)
-                .putString("model", prefs.model)
-                .putString("api_key", prefs.apiKey)
-                .apply()
+            val json = org.json.JSONObject()
+                .put("enabled", prefs.enabled)
+                .put("base_url", prefs.baseUrl)
+                .put("model", prefs.model)
+                .put("api_key", prefs.apiKey)
+            context.filesDir.resolve(FILE).writeText(json.toString())
+        }
+
+        private fun defaults() = VisionPrefs(
+            enabled = false,
+            baseUrl = "https://api.openai.com/v1",
+            model = "gpt-4o-mini",
+            apiKey = "",
+        )
+    }
+}
+
+/** The last status line, shared between the UI and the import worker process. */
+object StatusStore {
+    private const val FILE = "last-status.txt"
+
+    fun write(context: Context, text: String) {
+        try {
+            context.filesDir.resolve(FILE).writeText(text)
+        } catch (_: Throwable) {
         }
     }
+
+    fun read(context: Context): String? =
+        try {
+            context.filesDir.resolve(FILE).takeIf { it.exists() }?.readText()?.takeIf { it.isNotBlank() }
+        } catch (_: Throwable) {
+            null
+        }
 }
 
 /** Serializes a vision analysis into the bundle's vision/ folder. */
@@ -237,4 +292,23 @@ object VisionCodec {
     } catch (_: Throwable) {
         null
     }
+}
+
+/** Cross-process flag: is an import worker running right now? */
+object ImportTracker {
+    private const val FILE = "import-running.txt"
+
+    fun setRunning(context: android.content.Context, running: Boolean) {
+        try {
+            context.filesDir.resolve(FILE).writeText(if (running) "1" else "0")
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun isRunning(context: android.content.Context): Boolean =
+        try {
+            context.filesDir.resolve(FILE).takeIf { it.exists() }?.readText()?.trim() == "1"
+        } catch (_: Throwable) {
+            false
+        }
 }

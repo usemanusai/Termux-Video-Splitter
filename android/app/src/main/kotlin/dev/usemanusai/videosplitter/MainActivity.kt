@@ -81,6 +81,8 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
+        CrashReporter.install(this)
+
         val tabs = findViewById<TabLayout>(R.id.tabs)
         val container = findViewById<FrameLayout>(R.id.tab_content)
         timelineView = layoutInflater.inflate(R.layout.tab_timeline, container, false)
@@ -154,7 +156,16 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        status.text = CaptureService.lastStatus ?: status.text
+        val lastCrash = CrashReporter.lastExitSummary(this)
+        // The persisted status covers both processes (capture and import) and
+        // is newer than this process's in-memory capture status.
+        val persisted = StatusStore.read(this)
+        status.text = when {
+            lastCrash != null -> lastCrash
+            persisted != null -> persisted
+            CaptureService.lastStatus != null -> CaptureService.lastStatus
+            else -> status.text
+        }
         refreshSessions()
     }
 
@@ -197,8 +208,17 @@ class MainActivity : AppCompatActivity() {
     private fun refreshSessions() {
         val items = sessions().map { dir ->
             val frames = dir.resolve("frames").listFiles()?.size ?: 0
-            val reconstruction = if (dir.resolve("RECONSTRUCTION.md").exists()) " ✓ reconstructed" else ""
-            "${dir.name} — $frames frames$reconstruction"
+            val finalizing = dir.resolve("TIMELINE.md").exists() || dir.resolve("manifest.json").exists() ||
+                ImportTracker.isRunning(this)
+            val state = when {
+                dir.resolve("RECONSTRUCTION.md").exists() -> " ✓ reconstructed"
+                frames > 0 && finalizing -> " — translating… (OCR/vision still running)"
+                frames > 0 -> " — frames kept, reconstruction missing (interrupted)"
+                dir.resolve("IMPORT-LOG.txt").exists() -> " ✗ no frames — see IMPORT-LOG.txt"
+                else -> ""
+            }
+            val importNote = if (frames == 0 && dir.resolve("IMPORT-LOG.txt").exists()) "" else " — $frames frames"
+            "${dir.name}$importNote$state"
         }
         sessionsList.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, items)
     }
