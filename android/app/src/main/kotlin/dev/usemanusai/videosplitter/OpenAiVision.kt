@@ -80,6 +80,9 @@ class OpenAiVisionClient(
 
     /** One blocking text completion on the configured endpoint (no image). */
     fun complete(prompt: String): String {
+        check(!plaintextOutsideLocalMachine()) {
+            "The vision base URL must use https:// — a plaintext URL would send the API key in the clear"
+        }
         val body = JSONObject().apply {
             put("model", model)
             put("max_tokens", 4000)
@@ -152,7 +155,12 @@ class OpenAiVisionClient(
     private fun plaintextOutsideLocalMachine(): Boolean {
         val url = baseUrl.trim().lowercase()
         if (!url.startsWith("http://")) return false
-        val host = url.removePrefix("http://").substringBefore('/').substringBefore(':')
+        val authority = url.removePrefix("http://").substringBefore('/')
+        val host = if (authority.startsWith("[")) {
+            authority.substringAfter('[').substringBefore(']')
+        } else {
+            authority.substringBefore(':')
+        }
         return host !in LOCAL_HOSTS
     }
 

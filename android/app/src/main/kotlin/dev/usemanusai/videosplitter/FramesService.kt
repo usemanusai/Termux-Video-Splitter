@@ -59,7 +59,13 @@ class FramesService : Service() {
         when (intent?.action) {
             ACTION_ANALYZE -> launch(intent, "Analyzing video") { analyze(it) }
             ACTION_EXPORT -> launch(intent, "Extracting frames") { export(it) }
-            ACTION_STOP -> cancelled = true
+            ACTION_STOP -> {
+                cancelled = true
+                if (!busy.get()) {
+                    publishCancelled("Nothing is running")
+                    stopSelf()
+                }
+            }
         }
         return START_NOT_STICKY
     }
