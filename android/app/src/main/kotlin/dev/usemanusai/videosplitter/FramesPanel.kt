@@ -97,6 +97,7 @@ class FramesPanel(
     private var choice: Choice? = null
     private var analysis: Analysis? = null
     private var lastJob: File? = null
+    private var busy = false
 
     /** Quality choices; 0 means "adapt to the video". */
     private val qualityChoices = listOf(0, 720, 1080, 1440, 1920, 2160)
@@ -205,6 +206,7 @@ class FramesPanel(
     }
 
     private fun stop() {
+        if (!busy) return
         activity.startService(
             Intent(activity, FramesService::class.java).setAction(FramesService.ACTION_STOP),
         )
@@ -282,6 +284,11 @@ class FramesPanel(
         setBusy(false)
         val message = intent.getStringExtra(FramesService.EXTRA_ERROR) ?: "Failed"
         status.text = message
+    }
+
+    fun onCancelled() {
+        setBusy(false)
+        status.text = "Cancelled"
     }
 
     // ---- plan fields -------------------------------------------------------
@@ -538,6 +545,7 @@ class FramesPanel(
     // ---- plumbing ----------------------------------------------------------
 
     private fun setBusy(busy: Boolean) {
+        this.busy = busy
         progress.visibility = if (busy) View.VISIBLE else View.GONE
         analyzeButton.isEnabled = !busy
         extractButton.isEnabled = !busy && analysis != null

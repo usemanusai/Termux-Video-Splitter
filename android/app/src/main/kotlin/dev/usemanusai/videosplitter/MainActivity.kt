@@ -47,6 +47,7 @@ class MainActivity : AppCompatActivity() {
                 FramesService.ACTION_ANALYZED -> framesPanel.onAnalyzed(intent)
                 FramesService.ACTION_EXPORTED -> framesPanel.onExported(intent)
                 FramesService.ACTION_FAILED -> framesPanel.onFailed(intent)
+                FramesService.ACTION_CANCELLED -> framesPanel.onCancelled()
             }
         }
     }
@@ -142,6 +143,7 @@ class MainActivity : AppCompatActivity() {
             addAction(FramesService.ACTION_ANALYZED)
             addAction(FramesService.ACTION_EXPORTED)
             addAction(FramesService.ACTION_FAILED)
+            addAction(FramesService.ACTION_CANCELLED)
         }, if (Build.VERSION.SDK_INT >= 33) Context.RECEIVER_NOT_EXPORTED else 0)
     }
 

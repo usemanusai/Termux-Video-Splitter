@@ -91,9 +91,12 @@ recorded in the export's `manifest.json`.
 
 The backend serves plain HTTP on a local address, so the app ships a network
 security config that permits cleartext (`res/xml/network_security_config.xml`).
-That is the app's only network traffic — capture, OCR, reconstruction and frame
-extraction all run on-device. Direct-media links keep working on their own
-path: a configured backend never captures an ordinary MP4/WebM URL.
+Capture, OCR, reconstruction and frame extraction all run on-device; the only
+traffic is what you point the app at — the backend, a direct media link, or the
+optional vision endpoint. Because cleartext is allowed, the vision client
+refuses a plaintext base URL unless it points at the local machine, so an API
+key never leaves over HTTP. Direct-media links keep working on their own path:
+a configured backend never captures an ordinary MP4/WebM URL.
 
 ### What an export contains
 

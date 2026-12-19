@@ -103,7 +103,7 @@ class FramesService : Service() {
                 val file = try {
                     download(url)
                 } catch (_: DownloadCancelled) {
-                    status("Analysis cancelled")
+                    publishCancelled("Analysis cancelled")
                     return
                 }
                 val probe = VideoSampling.probeFile(file)
@@ -149,7 +149,7 @@ class FramesService : Service() {
             }
         }
         if (cancelled) {
-            status("Analysis cancelled")
+            publishCancelled("Analysis cancelled")
             return
         }
         val cuts = detector.cuts
@@ -161,8 +161,16 @@ class FramesService : Service() {
     }
 
     private fun analyzeWithBackend(url: String, backend: String) {
+        if (cancelled) {
+            publishCancelled("Analysis cancelled")
+            return
+        }
         status("Asking the backend at $backend…")
         val reply = BackendClient.analyze(backend, url)
+        if (cancelled) {
+            publishCancelled("Analysis cancelled")
+            return
+        }
         if (!reply.ok) {
             throw IllegalStateException(reply.error ?: "The backend could not analyze that link")
         }
@@ -264,6 +272,10 @@ class FramesService : Service() {
                 BackendProtocol.extractRequest(jobId, settings.mode, settings.intervalMs, settings.longEdgePx, settings.maxFrames),
             )
             if (urls.isEmpty()) throw IllegalStateException("The backend returned no frames for that video")
+            if (cancelled) {
+                publishCancelled("Export cancelled")
+                return
+            }
             val jobDir = newJobDir(page)
             val framesDir = File(jobDir, "frames").apply { mkdirs() }
             val downloaded = ArrayList<StripFrame>()
@@ -295,6 +307,10 @@ class FramesService : Service() {
             resolvedKind = StripSource.KIND_BACKEND
             if (frames.isEmpty()) {
                 jobDir.deleteRecursively()
+                if (cancelled) {
+                    publishCancelled("Export cancelled")
+                    return
+                }
                 throw IllegalStateException("No frames were downloaded")
             }
             write(jobDir, page, sourceOf(StripSource.KIND_BACKEND, label, fingerprint), info, settings,
@@ -345,6 +361,10 @@ class FramesService : Service() {
         }
         if (written.isEmpty()) {
             jobDir.deleteRecursively()
+            if (cancelled) {
+                publishCancelled("Export cancelled")
+                return
+            }
             throw IllegalStateException("No frames could be decoded from that video")
         }
         write(jobDir, page, sourceOf(resolvedKind, label.ifBlank { probe.label }, fingerprint.ifBlank { probe.fingerprint }),
@@ -467,6 +487,12 @@ class FramesService : Service() {
         )
     }
 
+    /** Reports a cancelled operation: the tab needs a terminal event to stop waiting. */
+    private fun publishCancelled(text: String) {
+        status(text)
+        sendBroadcast(Intent(ACTION_CANCELLED).setPackage(packageName))
+    }
+
     private fun status(text: String) {
         lastStatus = text
         sendBroadcast(Intent(ACTION_STATUS).setPackage(packageName).putExtra(EXTRA_STATUS, text))
@@ -486,6 +512,7 @@ class FramesService : Service() {
         const val ACTION_ANALYZED = "dev.usemanusai.videosplitter.FRAMES_ANALYZED"
         const val ACTION_EXPORTED = "dev.usemanusai.videosplitter.FRAMES_EXPORTED"
         const val ACTION_FAILED = "dev.usemanusai.videosplitter.FRAMES_FAILED"
+        const val ACTION_CANCELLED = "dev.usemanusai.videosplitter.FRAMES_CANCELLED"
 
         const val EXTRA_SOURCE_KIND = "sourceKind"
         const val EXTRA_URI = "uri"

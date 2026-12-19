@@ -26,6 +26,11 @@ class OpenAiVisionClient(
 ) {
     /** One blocking call; run on a background executor. */
     fun analyze(bitmap: Bitmap): VisionAnalysis {
+        if (plaintextOutsideLocalMachine()) {
+            return VisionAnalysis(
+                error = "The vision base URL must use https:// — a plaintext URL would send the API key in the clear",
+            )
+        }
         return try {
             val body = JSONObject().apply {
                 put("model", model)
@@ -143,6 +148,14 @@ class OpenAiVisionClient(
         )
     }
 
+    /** True for an http:// endpoint that is not the machine itself. */
+    private fun plaintextOutsideLocalMachine(): Boolean {
+        val url = baseUrl.trim().lowercase()
+        if (!url.startsWith("http://")) return false
+        val host = url.removePrefix("http://").substringBefore('/').substringBefore(':')
+        return host !in LOCAL_HOSTS
+    }
+
     private fun JSONArray.toStringList(): List<String> =
         (0 until length()).mapNotNull { i ->
             optString(i).takeIf { it.isNotBlank() }
@@ -150,6 +163,8 @@ class OpenAiVisionClient(
 
     companion object {
         private const val MAX_WIDTH = 1024
+
+        private val LOCAL_HOSTS = setOf("localhost", "127.0.0.1", "10.0.2.2", "::1")
 
         private const val PROMPT = """You are translating one screenshot from a screen recording of an AI coding/agent harness (an app or a website) into structured data, for later reconstruction of the agent session. Read the pixels fully. Answer with ONLY a JSON object, no prose, using these fields:
 - "harness": the agentic AI product shown, as a lowercase id from this list if it matches: capy, claude-code, claude-web, cursor, copilot, chatgpt, gemini, manus, devin, windsurf, aider, codex, zed, jetbrains, vscode, termux. Otherwise null.

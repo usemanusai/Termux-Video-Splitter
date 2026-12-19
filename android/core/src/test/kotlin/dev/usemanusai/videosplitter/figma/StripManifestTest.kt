@@ -75,6 +75,14 @@ class StripManifestTest {
     }
 
     @Test
+    fun `a schemeless link keeps the parameter that identifies the video`() {
+        val first = StripManifest.fingerprintOfUrl("youtube.com/watch?v=AAA")
+        val second = StripManifest.fingerprintOfUrl("youtube.com/watch?v=BBB")
+        assertTrue(first != second, "schemeless videos must not share a fingerprint")
+        assertEquals(StripManifest.fingerprintOfUrl("https://youtube.com/watch?v=AAA"), first)
+    }
+
+    @Test
     fun `url fingerprints keep a case-sensitive path`() {
         assertTrue(
             StripManifest.fingerprintOfUrl("https://vimeo.com/AbC") !=

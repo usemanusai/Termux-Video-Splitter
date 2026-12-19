@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The only network traffic this app makes is the user's own video-to-figma
-     backend, which serves plain HTTP on a local address. Everything else the
-     app does (capture, OCR, reconstruction, frame extraction) is on-device. -->
+<!-- Cleartext is permitted because the user configures the destinations this
+     app talks to: the video-to-figma backend on a local address serves plain
+     HTTP, and a link the user pastes may be an http:// media file. The vision
+     client refuses a plaintext base URL unless it points at the local machine,
+     so an API key is never sent over HTTP. -->
 <network-security-config>
     <base-config cleartextTrafficPermitted="true" />
 </network-security-config>

@@ -125,7 +125,9 @@ object StripManifest {
         val base = withoutFragment.substringBefore('?')
         val query = withoutFragment.substringAfter('?', "")
         val schemeEnd = base.indexOf("://")
-        if (schemeEnd < 0) return "url:" + base.trimEnd('/')
+        // A pasted "youtube.com/watch?v=…" has no scheme; it is still the same
+        // video, so fingerprint it as the https link it resolves to.
+        if (schemeEnd < 0) return fingerprintOfUrl("https://" + withoutFragment)
         val scheme = base.substring(0, schemeEnd).lowercase()
         val rest = base.substring(schemeEnd + 3)
         val slash = rest.indexOf('/')
