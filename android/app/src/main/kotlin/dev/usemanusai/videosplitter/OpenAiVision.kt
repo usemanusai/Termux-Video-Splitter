@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.util.Base64
 import dev.usemanusai.videosplitter.recon.Json
+import dev.usemanusai.videosplitter.net.EndpointPolicy
 import dev.usemanusai.videosplitter.recon.VisionAnalysis
 import org.json.JSONArray
 import org.json.JSONObject
@@ -26,10 +27,8 @@ class OpenAiVisionClient(
 ) {
     /** One blocking call; run on a background executor. */
     fun analyze(bitmap: Bitmap): VisionAnalysis {
-        if (plaintextOutsideLocalMachine()) {
-            return VisionAnalysis(
-                error = "The vision base URL must use https:// — a plaintext URL would send the API key in the clear",
-            )
+        if (EndpointPolicy.isPlaintextRemote(baseUrl)) {
+            return VisionAnalysis(error = PLAINTEXT_ERROR)
         }
         return try {
             val body = JSONObject().apply {
@@ -80,9 +79,7 @@ class OpenAiVisionClient(
 
     /** One blocking text completion on the configured endpoint (no image). */
     fun complete(prompt: String): String {
-        check(!plaintextOutsideLocalMachine()) {
-            "The vision base URL must use https:// — a plaintext URL would send the API key in the clear"
-        }
+        check(!EndpointPolicy.isPlaintextRemote(baseUrl)) { PLAINTEXT_ERROR }
         val body = JSONObject().apply {
             put("model", model)
             put("max_tokens", 4000)
@@ -151,19 +148,6 @@ class OpenAiVisionClient(
         )
     }
 
-    /** True for an http:// endpoint that is not the machine itself. */
-    private fun plaintextOutsideLocalMachine(): Boolean {
-        val url = baseUrl.trim().lowercase()
-        if (!url.startsWith("http://")) return false
-        val authority = url.removePrefix("http://").substringBefore('/')
-        val host = if (authority.startsWith("[")) {
-            authority.substringAfter('[').substringBefore(']')
-        } else {
-            authority.substringBefore(':')
-        }
-        return host !in LOCAL_HOSTS
-    }
-
     private fun JSONArray.toStringList(): List<String> =
         (0 until length()).mapNotNull { i ->
             optString(i).takeIf { it.isNotBlank() }
@@ -172,7 +156,8 @@ class OpenAiVisionClient(
     companion object {
         private const val MAX_WIDTH = 1024
 
-        private val LOCAL_HOSTS = setOf("localhost", "127.0.0.1", "10.0.2.2", "::1")
+        private const val PLAINTEXT_ERROR =
+            "The vision base URL must use https:// — a plaintext URL would send the API key in the clear"
 
         private const val PROMPT = """You are translating one screenshot from a screen recording of an AI coding/agent harness (an app or a website) into structured data, for later reconstruction of the agent session. Read the pixels fully. Answer with ONLY a JSON object, no prose, using these fields:
 - "harness": the agentic AI product shown, as a lowercase id from this list if it matches: capy, claude-code, claude-web, cursor, copilot, chatgpt, gemini, manus, devin, windsurf, aider, codex, zed, jetbrains, vscode, termux. Otherwise null.
