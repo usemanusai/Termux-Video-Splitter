@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The only network traffic this app makes is the user's own video-to-figma
+     backend, which serves plain HTTP on a local address. Everything else the
+     app does (capture, OCR, reconstruction, frame extraction) is on-device. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

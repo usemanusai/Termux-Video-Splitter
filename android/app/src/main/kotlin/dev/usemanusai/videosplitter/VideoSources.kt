@@ -130,51 +130,55 @@ object LinkDownloader {
 
     private const val MAX_BYTES = 2L * 1024 * 1024 * 1024
 
-    fun download(url: String, target: File, onProgress: (Long, Long) -> Unit) {
+    fun download(
+        url: String,
+        target: File,
+        isCancelled: () -> Boolean = { false },
+        onProgress: (Long, Long) -> Unit = { _, _ -> },
+    ) {
         var current = URL(url)
-        var connection: HttpURLConnection? = null
         for (hop in 0..4) {
-            connection = (current.openConnection() as HttpURLConnection).apply {
+            if (isCancelled()) throw DownloadCancelled()
+            val connection = (current.openConnection() as HttpURLConnection).apply {
                 connectTimeout = 20_000
                 readTimeout = 30_000
                 instanceFollowRedirects = false
                 setRequestProperty("User-Agent", "ScreenTimeline/1.5 (Android)")
             }
-            val code = connection.responseCode
-            if (code in 300..399) {
-                val location = connection.getHeaderField("Location")
-                    ?: throw IllegalStateException("The link redirected without a target")
-                connection.disconnect()
-                current = URL(URL(current, location).toString())
-                continue
-            }
-            if (code !in 200..299) {
-                val detail = connection.errorStream?.bufferedReader()?.use { it.readText().take(200) }.orEmpty()
-                connection.disconnect()
-                throw IllegalStateException("Download failed with HTTP $code${if (detail.isBlank()) "" else ": $detail"}")
-            }
-            val length = connection.contentLengthLong.takeIf { it > 0 } ?: -1L
-            if (length > MAX_BYTES) {
-                connection.disconnect()
-                throw IllegalStateException("That link is larger than 2 GB")
-            }
-            target.parentFile?.mkdirs()
-            var copied = 0L
-            connection.inputStream.use { input ->
-                FileOutputStream(target).use { output ->
-                    val buffer = ByteArray(64 * 1024)
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        output.write(buffer, 0, read)
-                        copied += read
-                        if (copied > MAX_BYTES) throw IllegalStateException("That download is larger than 2 GB")
-                        onProgress(copied, length)
+            try {
+                val code = connection.responseCode
+                if (code in 300..399) {
+                    val location = connection.getHeaderField("Location")
+                        ?: throw IllegalStateException("The link redirected without a target")
+                    current = URL(URL(current, location).toString())
+                    continue
+                }
+                if (code !in 200..299) {
+                    val detail = connection.errorStream?.bufferedReader()?.use { it.readText().take(200) }.orEmpty()
+                    throw IllegalStateException("Download failed with HTTP $code${if (detail.isBlank()) "" else ": $detail"}")
+                }
+                val length = connection.contentLengthLong.takeIf { it > 0 } ?: -1L
+                if (length > MAX_BYTES) throw IllegalStateException("That link is larger than 2 GB")
+                target.parentFile?.mkdirs()
+                var copied = 0L
+                connection.inputStream.use { input ->
+                    FileOutputStream(target).use { output ->
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            if (isCancelled()) throw DownloadCancelled()
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            output.write(buffer, 0, read)
+                            copied += read
+                            if (copied > MAX_BYTES) throw IllegalStateException("That download is larger than 2 GB")
+                            onProgress(copied, length)
+                        }
                     }
                 }
+                return
+            } finally {
+                connection.disconnect()
             }
-            connection.disconnect()
-            return
         }
         throw IllegalStateException("The link redirected too many times")
     }

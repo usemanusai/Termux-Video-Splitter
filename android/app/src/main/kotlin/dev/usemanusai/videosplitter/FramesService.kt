@@ -7,6 +7,7 @@ import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
@@ -42,6 +43,9 @@ import java.util.concurrent.atomic.AtomicBoolean
  *    video-to-figma backend on the local network, which owns yt-dlp and
  *    ffmpeg.
  */
+/** Thrown when the user cancels a direct link download mid-stream. */
+class DownloadCancelled : Exception("download cancelled")
+
 class FramesService : Service() {
 
     private val busy = AtomicBoolean(false)
@@ -63,9 +67,9 @@ class FramesService : Service() {
     private fun launch(intent: Intent, title: String, body: (Intent) -> Unit) {
         startForegroundWith(title)
         if (!busy.compareAndSet(false, true)) {
+            // The delivery still has to be answered with startForeground, but
+            // the operation already running owns this service and its cleanup.
             status("An export is already running — cancel it or wait for it to finish")
-            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-            stopSelf()
             return
         }
         cancelled = false
@@ -93,10 +97,15 @@ class FramesService : Service() {
             val url = intent.getStringExtra(EXTRA_URL)?.trim().orEmpty()
             if (url.isEmpty()) throw IllegalArgumentException("Paste a video link first")
             val backend = intent.getStringExtra(EXTRA_BACKEND_URL)?.trim().orEmpty()
-            if (backend.isNotEmpty()) {
+            if (backend.isNotEmpty() && !LinkDownloader.isProbablyMedia(url)) {
                 analyzeWithBackend(url, backend)
             } else {
-                val file = download(url)
+                val file = try {
+                    download(url)
+                } catch (_: DownloadCancelled) {
+                    status("Analysis cancelled")
+                    return
+                }
                 val probe = VideoSampling.probeFile(file)
                 analyzeProbed(
                     probe.copy(label = url, fingerprint = StripManifest.fingerprintOfUrl(url)),
@@ -138,6 +147,10 @@ class FramesService : Service() {
                 if (samples % 10 == 0) status("Analyzing… $samples samples · ${detector.cuts.size} scene cuts")
                 t += step
             }
+        }
+        if (cancelled) {
+            status("Analysis cancelled")
+            return
         }
         val cuts = detector.cuts
         publishAnalyzed(
@@ -225,7 +238,7 @@ class FramesService : Service() {
         val page = intent.getStringExtra(EXTRA_PAGE).orEmpty()
         val backendJobId = intent.getStringExtra(EXTRA_BACKEND_JOB_ID)
         val backendUrl = intent.getStringExtra(EXTRA_BACKEND_URL).orEmpty().trim()
-        val timestamps = intent.getLongArrayExtra(EXTRA_TIMESTAMPS) ?: LongArray(0)
+        val timestamps = intent.getLongArrayExtra(EXTRA_TIMESTAMPS)?.toList() ?: emptyList()
         val analyzedInfo = VideoInfo(
             durationMs = intent.getLongExtra(EXTRA_DURATION_MS, 0),
             width = intent.getIntExtra(EXTRA_WIDTH, 0),
@@ -254,11 +267,27 @@ class FramesService : Service() {
             val jobDir = newJobDir(page)
             val framesDir = File(jobDir, "frames").apply { mkdirs() }
             val downloaded = ArrayList<StripFrame>()
-            urls.take(settings.maxFrames.coerceAtLeast(1)).forEachIndexed { index, url ->
-                if (cancelled) return@forEachIndexed
-                val name = "frame-%04d%s".format(index + 1, extensionOf(url))
-                BackendClient.downloadFrame(url, File(framesDir, name))
-                downloaded += StripFrame(index + 1, -1, "frames/$name")
+            val targetLongEdge = FramePlanner.exportLongEdge(analyzedInfo, settings.longEdgePx)
+            for (url in urls) {
+                if (cancelled || downloaded.size >= settings.maxFrames.coerceAtLeast(1)) break
+                val staged = File(framesDir, "frame-%04d.source".format(downloaded.size + 1))
+                try {
+                    BackendClient.downloadFrame(url, staged)
+                    val source = BitmapFactory.decodeFile(staged.absolutePath) ?: continue
+                    val scaled = VideoSampling.scaleToLongEdge(source, targetLongEdge)
+                    try {
+                        val name = "frame-%04d.jpg".format(downloaded.size + 1)
+                        FileOutputStream(File(framesDir, name)).use { out ->
+                            scaled.compress(Bitmap.CompressFormat.JPEG, 92, out)
+                        }
+                        downloaded += StripFrame(downloaded.size + 1, -1, "frames/$name")
+                    } finally {
+                        if (scaled !== source) scaled.recycle()
+                        source.recycle()
+                    }
+                } finally {
+                    staged.delete()
+                }
                 status("Downloading frames… ${downloaded.size}/${urls.size}")
             }
             frames = downloaded
@@ -368,12 +397,6 @@ class FramesService : Service() {
     private fun sourceOf(kind: String, label: String, fingerprint: String): StripSource =
         StripSource(kind, label.ifBlank { "video" }, fingerprint)
 
-    private fun extensionOf(url: String): String {
-        val path = url.substringBefore('#').substringBefore('?').lowercase()
-        val extension = path.substringAfterLast('.', "")
-        return if (extension in setOf("jpg", "jpeg", "png", "webp")) ".$extension" else ".jpg"
-    }
-
     private fun earlierManifests(pageDir: File?): List<String> =
         pageDir?.listFiles { file -> file.isDirectory }?.mapNotNull { dir ->
             File(dir, "manifest.json").takeIf { it.isFile }?.let { runCatching { it.readText() }.getOrNull() }
@@ -384,9 +407,19 @@ class FramesService : Service() {
     private fun download(url: String): File {
         status("Downloading $url…")
         val cache = File(cacheDir, "video-cache").apply { mkdirs() }
-        val target = File(cache, "${Integer.toHexString(url.hashCode())}-${System.currentTimeMillis() % 1000}.mp4")
-        LinkDownloader.download(url, target) { copied, total ->
-            if (total > 0) status("Downloading… ${copied * 100 / total}%")
+        cache.listFiles()?.forEach { it.delete() }
+        val target = File(cache, "${Integer.toHexString(url.hashCode())}.mp4")
+        try {
+            LinkDownloader.download(url, target, { cancelled }) { copied, total ->
+                if (!cancelled && total > 0) status("Downloading… ${copied * 100 / total}%")
+            }
+        } catch (t: Throwable) {
+            target.delete()
+            throw t
+        }
+        if (cancelled) {
+            target.delete()
+            throw DownloadCancelled()
         }
         return target
     }

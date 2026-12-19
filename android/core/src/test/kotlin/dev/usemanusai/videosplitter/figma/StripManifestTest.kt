@@ -10,7 +10,7 @@ class StripManifestTest {
 
     private fun job(
         jobId: String = "20260101-120000-frames",
-        fingerprint: String = StripManifest.fingerprintOfUrl("https://vimeo.com/123?token=abc"),
+        fingerprint: String = StripManifest.fingerprintOfUrl("https://vimeo.com/123?utm_source=x"),
         page: String = "Inspiration",
     ) = StripJob(
         page = page,
@@ -59,11 +59,27 @@ class StripManifestTest {
     }
 
     @Test
-    fun `url fingerprints ignore tokens, fragments and letter case`() {
-        val a = StripManifest.fingerprintOfUrl("https://Vimeo.com/123/?token=abc#t=1")
+    fun `url fingerprints ignore tracking params, fragments and letter case`() {
+        val a = StripManifest.fingerprintOfUrl("https://Vimeo.com/123/?utm_source=news#t=1")
         val b = StripManifest.fingerprintOfUrl("https://vimeo.com/123")
         assertEquals(a, b)
         assertTrue(a.startsWith("url:https://vimeo.com/123"))
+    }
+
+    @Test
+    fun `url fingerprints keep the parameter that identifies the video`() {
+        val first = StripManifest.fingerprintOfUrl("https://www.youtube.com/watch?v=AAA&t=30")
+        val second = StripManifest.fingerprintOfUrl("https://www.youtube.com/watch?v=BBB")
+        assertTrue(first != second, "two different videos must not share a fingerprint")
+        assertTrue(first.endsWith("?v=AAA"))
+    }
+
+    @Test
+    fun `url fingerprints keep a case-sensitive path`() {
+        assertTrue(
+            StripManifest.fingerprintOfUrl("https://vimeo.com/AbC") !=
+                StripManifest.fingerprintOfUrl("https://vimeo.com/abc"),
+        )
     }
 
     @Test

@@ -37,6 +37,13 @@ data class StripJob(
  */
 object StripManifest {
 
+    /** Query parameters that describe where a click came from, never which video it is. */
+    private val TRACKING_KEYS = setOf(
+        "t", "start", "end", "si", "feature", "ref", "ref_src", "ref_url",
+        "fbclid", "gclid", "msclkid", "igshid", "spm", "share", "share_plid",
+    )
+
+
     fun json(job: StripJob): String = Json.encode(
         linkedMapOf(
             "schema" to "video-to-frames/1",
@@ -108,23 +115,29 @@ object StripManifest {
         "file:${name.lowercase()}:$sizeBytes:$durationMs"
 
     /**
-     * Identity of a link. Query strings and fragments are dropped — they carry
-     * session tokens and tracking, not the video's identity — and the host is
-     * compared case-insensitively.
+     * Identity of a link. Only the scheme and the host are normalised, plus
+     * tracking parameters dropped: a video's identity can live in the path
+     * (which can be case-sensitive) or in a query like `?v=`, so neither is
+     * thrown away.
      */
     fun fingerprintOfUrl(url: String): String {
-        val trimmed = url.trim()
-        val withoutFragment = trimmed.substringBefore('#')
-        val withoutQuery = withoutFragment.substringBefore('?')
-        val lowercased = withoutQuery.lowercase()
-        val normalized = if (lowercased.startsWith("https://")) {
-            "https://" + lowercased.removePrefix("https://")
-        } else if (lowercased.startsWith("http://")) {
-            "http://" + lowercased.removePrefix("http://")
-        } else {
-            lowercased
+        val withoutFragment = url.trim().substringBefore('#')
+        val base = withoutFragment.substringBefore('?')
+        val query = withoutFragment.substringAfter('?', "")
+        val schemeEnd = base.indexOf("://")
+        if (schemeEnd < 0) return "url:" + base.trimEnd('/')
+        val scheme = base.substring(0, schemeEnd).lowercase()
+        val rest = base.substring(schemeEnd + 3)
+        val slash = rest.indexOf('/')
+        val host = (if (slash < 0) rest else rest.substring(0, slash)).lowercase()
+        val path = if (slash < 0) "" else rest.substring(slash)
+        val kept = query.split('&').filter { part ->
+            val key = part.substringBefore('=').lowercase()
+            part.isNotBlank() && key.isNotBlank() && key !in TRACKING_KEYS && !key.startsWith("utm_")
         }
-        return "url:${normalized.trimEnd('/')}"
+        val normalized = scheme + "://" + host + path.trimEnd('/') +
+            if (kept.isEmpty()) "" else "?" + kept.joinToString("&")
+        return "url:" + normalized
     }
 
     /**

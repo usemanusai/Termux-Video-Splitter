@@ -22,11 +22,18 @@ import android.widget.Toast
 import androidx.core.content.FileProvider
 import dev.usemanusai.videosplitter.figma.FrameMode
 import dev.usemanusai.videosplitter.figma.FramePlanner
+import dev.usemanusai.videosplitter.figma.MiniJson
 import dev.usemanusai.videosplitter.figma.PlanSettings
 import dev.usemanusai.videosplitter.figma.StripManifest
 import dev.usemanusai.videosplitter.figma.StripSource
 import dev.usemanusai.videosplitter.figma.VideoInfo
+import dev.usemanusai.videosplitter.figma.asJsonInt
+import dev.usemanusai.videosplitter.figma.asJsonList
+import dev.usemanusai.videosplitter.figma.asJsonLong
+import dev.usemanusai.videosplitter.figma.asJsonMap
+import dev.usemanusai.videosplitter.figma.asJsonString
 import dev.usemanusai.videosplitter.figma.formatSeconds
+import dev.usemanusai.videosplitter.recon.Json
 import java.io.File
 
 /**
@@ -34,6 +41,10 @@ import java.io.File
  * frame plan, and export one horizontal filmstrip sized to the video's aspect
  * ratio — the same seven steps as the video-to-figma tool, without Figma
  * running on the phone.
+ *
+ * The source, the analysis result and the last export are persisted, so a
+ * rotation (or the activity being recreated while the service works) does not
+ * strand the user with a disabled export button.
  */
 class FramesPanel(
     private val activity: Activity,
@@ -105,6 +116,7 @@ class FramesPanel(
         }
 
         restore()
+        restoreState()
 
         pickButton.setOnClickListener { pickVideo?.invoke() }
         useLink.setOnClickListener { useTypedLink() }
@@ -113,8 +125,6 @@ class FramesPanel(
         cancelButton.setOnClickListener { stop() }
         shareButton.setOnClickListener { share() }
 
-        shareButton.isEnabled = false
-        extractButton.isEnabled = false
         status.text = FramesService.lastStatus ?: activity.getString(R.string.frames_idle)
         refreshDuplicates()
     }
@@ -123,10 +133,11 @@ class FramesPanel(
 
     fun onVideoPicked(uri: Uri) {
         choice = Choice(StripSource.KIND_FILE, uri = uri)
-        val name = runCatching { VideoSampling.probeUri(activity, uri).label }.getOrNull() ?: uri.lastPathSegment ?: "video"
-        sourceSummary.text = "File: $name"
         analysis = null
+        renderSource()
+        setBusy(false)
         extractButton.isEnabled = false
+        persistState()
         analyze()
     }
 
@@ -137,13 +148,10 @@ class FramesPanel(
             return
         }
         choice = Choice(StripSource.KIND_URL, url = url)
-        sourceSummary.text = if (backend().isNotEmpty() && !LinkDownloader.isProbablyMedia(url)) {
-            "Link (through the backend): $url"
-        } else {
-            "Link: $url"
-        }
         analysis = null
+        renderSource()
         extractButton.isEnabled = false
+        persistState()
         analyze()
     }
 
@@ -173,6 +181,7 @@ class FramesPanel(
             return
         }
         persist(settings)
+        persistState()
         val intent = Intent(activity, FramesService::class.java)
             .setAction(FramesService.ACTION_EXPORT)
             .putExtra(FramesService.EXTRA_SOURCE_KIND, analyzed.kind)
@@ -199,7 +208,6 @@ class FramesPanel(
         activity.startService(
             Intent(activity, FramesService::class.java).setAction(FramesService.ACTION_STOP),
         )
-        setBusy(false)
         status.text = "Cancelling…"
     }
 
@@ -216,7 +224,6 @@ class FramesPanel(
     }
 
     fun onAnalyzed(intent: Intent) {
-        val kind = intent.getStringExtra(FramesService.EXTRA_SOURCE_KIND) ?: StripSource.KIND_FILE
         val info = VideoInfo(
             durationMs = intent.getLongExtra(FramesService.EXTRA_DURATION_MS, 0),
             width = intent.getIntExtra(FramesService.EXTRA_WIDTH, 0),
@@ -231,7 +238,7 @@ class FramesPanel(
             longEdgePx = intent.getIntExtra(FramesService.EXTRA_LONG_EDGE, PlanSettings.DEFAULT_LONG_EDGE_PX),
         )
         analysis = Analysis(
-            kind = kind,
+            kind = intent.getStringExtra(FramesService.EXTRA_SOURCE_KIND) ?: StripSource.KIND_FILE,
             label = intent.getStringExtra(FramesService.EXTRA_LABEL).orEmpty(),
             fingerprint = intent.getStringExtra(FramesService.EXTRA_FINGERPRINT).orEmpty(),
             localPath = intent.getStringExtra(FramesService.EXTRA_LOCAL_PATH),
@@ -242,19 +249,11 @@ class FramesPanel(
             suggestion = suggestion,
         )
         applySuggestion(suggestion)
-        val mode = if (suggestion.mode == FrameMode.SCENE) "scene cuts" else "every ${suggestion.intervalMs / 1000}s"
-        analysisView.text = buildString {
-            append("${info.width}×${info.height} · ${formatSeconds(info.durationMs)} · ${cuts.size} scene cuts\n")
-            append("Suggested: $mode, up to ${suggestion.maxFrames} frames at ${suggestion.longEdgePx}px long edge")
-        }
-        if (analysis?.kind == StripSource.KIND_BACKEND) {
-            sourceSummary.text = "Backend job: ${analysis?.backendJobId ?: "—"} (${analysis?.label.orEmpty()})"
-        } else {
-            sourceSummary.text = "Source: ${analysis?.label.orEmpty()}"
-        }
+        renderAnalysis()
         setBusy(false)
         extractButton.isEnabled = true
         refreshDuplicates()
+        persistState()
     }
 
     fun onExported(intent: Intent) {
@@ -276,6 +275,7 @@ class FramesPanel(
         }
         showStrip(dir)
         refreshDuplicates()
+        persistState()
     }
 
     fun onFailed(intent: Intent) {
@@ -291,10 +291,8 @@ class FramesPanel(
         maxField.setText(settings.maxFrames.toString())
         intervalField.setText((settings.intervalMs / 1000.0).toString())
         val target = settings.longEdgePx
-        val position = qualityChoices.indexOfFirst { it != 0 && it >= target }.let {
-            if (it < 0) qualityChoices.indexOfFirst { it == 0 }.coerceAtLeast(0) else it
-        }
-        qualitySpinner.setSelection(position)
+        val position = qualityChoices.indexOfFirst { it != 0 && it >= target }
+        qualitySpinner.setSelection(if (position < 0) 0 else position)
         updatePlanHint()
     }
 
@@ -319,9 +317,10 @@ class FramesPanel(
 
     private fun updatePlanHint() {
         val analyzed = analysis ?: return
-        val plan = FramePlanner.plan(analyzed.info, analyzed.cuts, currentSettings(analyzed))
+        val settings = currentSettings(analyzed)
+        val plan = FramePlanner.plan(analyzed.info, analyzed.cuts, settings)
         qualityLabel.text = activity.getString(R.string.frames_quality) +
-            " — ${plan.timestampsMs.size} frames at ${FramePlanner.exportLongEdge(analyzed.info, currentSettings(analyzed).longEdgePx)}px"
+            " — ${plan.timestampsMs.size} frames at ${settings.longEdgePx}px"
     }
 
     // ---- destination and duplicates ---------------------------------------
@@ -358,6 +357,129 @@ class FramesPanel(
         }
     }
 
+    // ---- rendering ---------------------------------------------------------
+
+    private fun renderSource() {
+        val analyzed = analysis
+        val current = choice
+        sourceSummary.text = when {
+            analyzed != null -> analysisSourceLine(analyzed)
+            current == null -> activity.getString(R.string.frames_no_source)
+            current.url != null -> "Link: ${current.url}"
+            else -> "File selected"
+        }
+    }
+
+    private fun analysisSourceLine(analyzed: Analysis): String = when {
+        analyzed.kind == StripSource.KIND_BACKEND ->
+            "Backend job: ${analyzed.backendJobId ?: "—"} (${analyzed.label})"
+        analyzed.localPath != null -> "Link: ${analyzed.label}"
+        else -> "Source: ${analyzed.label}"
+    }
+
+    private fun renderAnalysis() {
+        val analyzed = analysis ?: return
+        val mode = if (analyzed.suggestion.mode == FrameMode.SCENE) {
+            "scene cuts"
+        } else {
+            "every ${analyzed.suggestion.intervalMs / 1000}s"
+        }
+        analysisView.text = "${analyzed.info.width}×${analyzed.info.height} · " +
+            "${formatSeconds(analyzed.info.durationMs)} · ${analyzed.cuts.size} scene cuts\n" +
+            "Suggested: $mode, up to ${analyzed.suggestion.maxFrames} frames at " +
+            "${analyzed.suggestion.longEdgePx}px long edge"
+        renderSource()
+    }
+
+    // ---- persistence -------------------------------------------------------
+
+    private fun persistState() {
+        val snapshot = mapOf(
+            "choice" to choice?.let {
+                mapOf("kind" to it.kind, "uri" to it.uri?.toString(), "url" to it.url)
+            },
+            "analysis" to analysis?.let {
+                mapOf(
+                    "kind" to it.kind,
+                    "label" to it.label,
+                    "fingerprint" to it.fingerprint,
+                    "localPath" to it.localPath,
+                    "backendJobId" to it.backendJobId,
+                    "backendUrl" to it.backendUrl,
+                    "info" to mapOf(
+                        "durationMs" to it.info.durationMs,
+                        "width" to it.info.width,
+                        "height" to it.info.height,
+                    ),
+                    "cuts" to it.cuts,
+                    "suggestion" to mapOf(
+                        "mode" to it.suggestion.mode.name,
+                        "maxFrames" to it.suggestion.maxFrames,
+                        "intervalMs" to it.suggestion.intervalMs,
+                        "longEdgePx" to it.suggestion.longEdgePx,
+                    ),
+                )
+            },
+            "job" to lastJob?.absolutePath,
+            "summary" to stripSummary.text.toString(),
+        )
+        prefs.edit().putString(PREF_STATE, Json.encode(snapshot)).apply()
+    }
+
+    private fun restoreState() {
+        val state = MiniJson.parse(prefs.getString(PREF_STATE, null) ?: return).asJsonMap() ?: return
+        state["choice"].asJsonMap()?.let { map ->
+            val kind = map["kind"].asJsonString() ?: return@let
+            choice = Choice(
+                kind = kind,
+                uri = map["uri"].asJsonString()?.let { Uri.parse(it) },
+                url = map["url"].asJsonString(),
+            )
+        }
+        state["analysis"].asJsonMap()?.let { map ->
+            val info = map["info"].asJsonMap()
+            val suggestion = map["suggestion"].asJsonMap()
+            analysis = Analysis(
+                kind = map["kind"].asJsonString() ?: StripSource.KIND_FILE,
+                label = map["label"].asJsonString().orEmpty(),
+                fingerprint = map["fingerprint"].asJsonString().orEmpty(),
+                localPath = map["localPath"].asJsonString(),
+                backendJobId = map["backendJobId"].asJsonString(),
+                backendUrl = map["backendUrl"].asJsonString(),
+                info = VideoInfo(
+                    durationMs = info?.get("durationMs").asJsonLong() ?: 0,
+                    width = info?.get("width").asJsonInt() ?: 0,
+                    height = info?.get("height").asJsonInt() ?: 0,
+                ),
+                cuts = map["cuts"].asJsonList()?.mapNotNull { it.asJsonLong() } ?: emptyList(),
+                suggestion = PlanSettings(
+                    mode = modeOf(suggestion?.get("mode").asJsonString()),
+                    maxFrames = suggestion?.get("maxFrames").asJsonInt() ?: PlanSettings.DEFAULT_MAX_FRAMES,
+                    intervalMs = suggestion?.get("intervalMs").asJsonLong() ?: PlanSettings.DEFAULT_INTERVAL_MS,
+                    longEdgePx = suggestion?.get("longEdgePx").asJsonInt() ?: PlanSettings.DEFAULT_LONG_EDGE_PX,
+                ),
+            )
+        }
+        analysis?.let {
+            applySuggestion(it.suggestion)
+            renderAnalysis()
+            extractButton.isEnabled = true
+        }
+        state["job"].asJsonString()?.let { path ->
+            val dir = File(path)
+            if (dir.isDirectory) {
+                lastJob = dir
+                shareButton.isEnabled = true
+                showStrip(dir)
+            }
+        }
+        state["summary"].asJsonString()?.takeIf { it.isNotBlank() }?.let { stripSummary.text = it }
+        renderSource()
+    }
+
+    private fun modeOf(value: String?): FrameMode =
+        runCatching { FrameMode.valueOf(value ?: "") }.getOrDefault(FrameMode.SCENE)
+
     // ---- filmstrip preview and sharing ------------------------------------
 
     private fun showStrip(dir: File) {
@@ -369,12 +491,13 @@ class FramesPanel(
         val height = dp(120)
         val width = (height * aspect).toInt().coerceAtLeast(1)
         files.take(MAX_PREVIEW).forEach { file ->
-            val view = ImageView(activity).apply {
-                layoutParams = LinearLayout.LayoutParams(width, height).apply { marginEnd = dp(6) }
-                scaleType = ImageView.ScaleType.CENTER_CROP
-                contentDescription = file.name
-            }
-            stripRow.addView(view)
+            stripRow.addView(
+                ImageView(activity).apply {
+                    layoutParams = LinearLayout.LayoutParams(width, height).apply { marginEnd = dp(6) }
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    contentDescription = file.name
+                },
+            )
         }
         Thread {
             files.take(MAX_PREVIEW).forEachIndexed { index, file ->
@@ -440,6 +563,9 @@ class FramesPanel(
         }
         maxField.setOnFocusChangeListener { _, hasFocus -> if (!hasFocus) updatePlanHint() }
         intervalField.setOnFocusChangeListener { _, hasFocus -> if (!hasFocus) updatePlanHint() }
+        backendField.setOnFocusChangeListener { _, hasFocus ->
+            if (!hasFocus) prefs.edit().putString(PREF_BACKEND, backend()).apply()
+        }
     }
 
     private fun persist(settings: PlanSettings) {
@@ -466,6 +592,7 @@ class FramesPanel(
         const val PREF_MAX = "maxFrames"
         const val PREF_INTERVAL = "interval"
         const val PREF_QUALITY = "quality"
+        const val PREF_STATE = "state"
         const val MAX_FRAMES = 200
         const val MAX_PREVIEW = 60
     }

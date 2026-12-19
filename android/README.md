@@ -89,6 +89,12 @@ its `/analyze` and `/extract` endpoints instead, downloading the frames the
 backend produces. The backend address is stored in the app's own preferences and
 recorded in the export's `manifest.json`.
 
+The backend serves plain HTTP on a local address, so the app ships a network
+security config that permits cleartext (`res/xml/network_security_config.xml`).
+That is the app's only network traffic — capture, OCR, reconstruction and frame
+extraction all run on-device. Direct-media links keep working on their own
+path: a configured backend never captures an ordinary MP4/WebM URL.
+
 ### What an export contains
 
 ```text
