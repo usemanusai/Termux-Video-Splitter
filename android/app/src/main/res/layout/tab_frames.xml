@@ -1,0 +1,213 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="16dp">
+
+        <TextView
+            android:id="@+id/frames_status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:paddingBottom="12dp"
+            android:text="@string/frames_idle"
+            android:textSize="15sp" />
+
+        <TextView
+            style="@style/FramesSectionTitle"
+            android:text="@string/frames_source" />
+
+        <EditText
+            android:id="@+id/frames_url"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="@string/frames_url_hint"
+            android:importantForAutofill="no"
+            android:inputType="textUri" />
+
+        <Button
+            android:id="@+id/frames_use_link"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/frames_use_link" />
+
+        <Button
+            android:id="@+id/frames_pick_video"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/frames_pick_video" />
+
+        <TextView
+            android:id="@+id/frames_source_summary"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:paddingTop="6dp"
+            android:text="@string/frames_no_source"
+            android:textSize="14sp" />
+
+        <Button
+            android:id="@+id/frames_analyze"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/frames_analyze" />
+
+        <TextView
+            android:id="@+id/frames_analysis"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:paddingTop="6dp"
+            android:textSize="14sp" />
+
+        <TextView
+            style="@style/FramesSectionTitle"
+            android:text="@string/frames_plan" />
+
+        <RadioGroup
+            android:id="@+id/frames_mode"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+            <RadioButton
+                android:id="@+id/frames_mode_scene"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:checked="true"
+                android:text="@string/frames_mode_scene" />
+
+            <RadioButton
+                android:id="@+id/frames_mode_interval"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="@string/frames_mode_interval" />
+        </RadioGroup>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+            <EditText
+                android:id="@+id/frames_max"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:hint="@string/frames_max_hint"
+                android:importantForAutofill="no"
+                android:inputType="number" />
+
+            <EditText
+                android:id="@+id/frames_interval"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:hint="@string/frames_interval_hint"
+                android:importantForAutofill="no"
+                android:inputType="numberDecimal" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/frames_quality_label"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:paddingTop="6dp"
+            android:text="@string/frames_quality"
+            android:textSize="14sp" />
+
+        <Spinner
+            android:id="@+id/frames_quality"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content" />
+
+        <TextView
+            style="@style/FramesSectionTitle"
+            android:text="@string/frames_destination" />
+
+        <EditText
+            android:id="@+id/frames_page"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="@string/frames_page_hint"
+            android:importantForAutofill="no"
+            android:inputType="text" />
+
+        <TextView
+            android:id="@+id/frames_duplicates"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:paddingTop="4dp"
+            android:textSize="13sp" />
+
+        <Button
+            android:id="@+id/frames_extract"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/frames_extract" />
+
+        <Button
+            android:id="@+id/frames_cancel"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/frames_cancel" />
+
+        <Button
+            android:id="@+id/frames_share"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/frames_share" />
+
+        <ProgressBar
+            android:id="@+id/frames_progress"
+            style="?android:attr/progressBarStyleHorizontal"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:indeterminate="true"
+            android:visibility="gone" />
+
+        <TextView
+            style="@style/FramesSectionTitle"
+            android:text="@string/frames_backend" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/frames_backend_help"
+            android:textSize="13sp" />
+
+        <EditText
+            android:id="@+id/frames_backend"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="@string/frames_backend_hint"
+            android:importantForAutofill="no"
+            android:inputType="textUri" />
+
+        <TextView
+            style="@style/FramesSectionTitle"
+            android:text="@string/frames_strip" />
+
+        <TextView
+            android:id="@+id/frames_strip_summary"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:textSize="13sp" />
+
+        <HorizontalScrollView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:paddingTop="8dp">
+
+            <LinearLayout
+                android:id="@+id/frames_strip"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal" />
+        </HorizontalScrollView>
+    </LinearLayout>
+</ScrollView>

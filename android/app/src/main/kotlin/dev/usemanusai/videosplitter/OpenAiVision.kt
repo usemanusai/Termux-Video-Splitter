@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.util.Base64
 import dev.usemanusai.videosplitter.recon.Json
+import dev.usemanusai.videosplitter.net.EndpointPolicy
 import dev.usemanusai.videosplitter.recon.VisionAnalysis
 import org.json.JSONArray
 import org.json.JSONObject
@@ -26,6 +27,9 @@ class OpenAiVisionClient(
 ) {
     /** One blocking call; run on a background executor. */
     fun analyze(bitmap: Bitmap): VisionAnalysis {
+        if (EndpointPolicy.isPlaintextRemote(baseUrl)) {
+            return VisionAnalysis(error = PLAINTEXT_ERROR)
+        }
         return try {
             val body = JSONObject().apply {
                 put("model", model)
@@ -75,6 +79,7 @@ class OpenAiVisionClient(
 
     /** One blocking text completion on the configured endpoint (no image). */
     fun complete(prompt: String): String {
+        check(!EndpointPolicy.isPlaintextRemote(baseUrl)) { PLAINTEXT_ERROR }
         val body = JSONObject().apply {
             put("model", model)
             put("max_tokens", 4000)
@@ -150,6 +155,9 @@ class OpenAiVisionClient(
 
     companion object {
         private const val MAX_WIDTH = 1024
+
+        private const val PLAINTEXT_ERROR =
+            "The vision base URL must use https:// — a plaintext URL would send the API key in the clear"
 
         private const val PROMPT = """You are translating one screenshot from a screen recording of an AI coding/agent harness (an app or a website) into structured data, for later reconstruction of the agent session. Read the pixels fully. Answer with ONLY a JSON object, no prose, using these fields:
 - "harness": the agentic AI product shown, as a lowercase id from this list if it matches: capy, claude-code, claude-web, cursor, copilot, chatgpt, gemini, manus, devin, windsurf, aider, codex, zed, jetbrains, vscode, termux. Otherwise null.

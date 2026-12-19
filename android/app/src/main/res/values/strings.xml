@@ -5,4 +5,29 @@
     <string name="stop_recording">Stop and write bundle</string>
     <string name="idle">Idle. Starting records the screen as a screenshot timeline: one frame per real change, full OCR translation, and an agent-session reconstruction.</string>
     <string name="touch_log_description">Marks touch-activity timestamps for the Screen Timeline recorder. It only observes events and never intercepts input, so touch behaviour is unchanged.</string>
+    <string name="tab_timeline">Timeline</string>
+    <string name="tab_frames">Video → frames</string>
+
+    <string name="frames_idle">Paste a video link or pick a video: the app analyzes it, suggests a frame plan, and exports the frames as one horizontal filmstrip sized to the video\'s aspect ratio — the frame stack the video-to-figma Figma plugin builds.</string>
+    <string name="frames_source">Source</string>
+    <string name="frames_url_hint">https://… video link</string>
+    <string name="frames_use_link">Use this link</string>
+    <string name="frames_pick_video">Pick a video file…</string>
+    <string name="frames_no_source">No source yet.</string>
+    <string name="frames_analyze">Analyze</string>
+    <string name="frames_plan">Frame plan</string>
+    <string name="frames_mode_scene">Scene cuts</string>
+    <string name="frames_mode_interval">Every N seconds</string>
+    <string name="frames_max_hint">max frames</string>
+    <string name="frames_interval_hint">interval (s)</string>
+    <string name="frames_quality">Quality (long edge)</string>
+    <string name="frames_destination">Destination page</string>
+    <string name="frames_page_hint">page name</string>
+    <string name="frames_extract">Extract frames</string>
+    <string name="frames_cancel">Cancel</string>
+    <string name="frames_share">Share filmstrip (.zip)</string>
+    <string name="frames_backend">Backend (optional)</string>
+    <string name="frames_backend_help">YouTube, X and Vimeo links need the video-to-figma backend, because resolving them takes yt-dlp. Point this at that backend on your network; leave it empty to analyze and extract on the phone.</string>
+    <string name="frames_backend_hint">http://192.168.1.20:8765</string>
+    <string name="frames_strip">Filmstrip</string>
 </resources>
